@@ -10,17 +10,17 @@
 1. **语音输入（STT）**：面向软件开发者，主打**中文为主 + 夹杂英文开发词汇/单个字母缩写**（如 `git rebase`、`PR`、`API`、`ts`、`cd`、`useEffect`），针对**英文发音不标准**与**轻声说话不灵敏**做专门优化；采用**按住快捷键说话（Push-to-Talk）、松开整句高精度上屏**的交互，支持多后端一键切换与实测对比。
 2. **跨窗口连续朗读（TTS）**：在浏览器、终端、Zed、VS Code 等任意窗口中，通过**安全分级取词**（Wayland Primary Selection 选区 / 剪贴板）或**框选屏幕区域 OCR** 捕获文本，按快捷键**流式分句秒开连续朗读**，支持暂停/继续、停止、跳句、调语速，主用微软 `edge-tts`（中英混读自然免费）+ 本地 `sherpa-onnx` 离线自动兜底。
 
-### 1.2 当前系统环境实测结果
-| 维度 | 检测结果 | 对方案的关键意义 |
+### 1.2 参考运行环境与前置要求
+| 维度 | 参考环境（Debian / KDE Plasma 6 Wayland） | 对方案的关键意义 |
 | :--- | :--- | :--- |
-| 系统与桌面 | Debian forky/sid，KDE Plasma 6 (**Wayland**，合成器为 **KWin**) | 全局按键监听、取词与跨窗口粘贴均需原生适配 Wayland |
-| CPU / 内存 | AMD Ryzen AI 9 HX 370 (24 线程) / 30GB RAM (可用 23GB) | 本地跑 ONNX 模型（SenseVoiceSmall / Matcha-zh-en）速度极快（100~300ms） |
-| 音频栈 | PipeWire 1.6.12（`pw-record` / `pw-cat` / `pw-play` 已装） | **直接通过 PipeWire 原生命令行管道采集与播放**，彻底规避 PortAudio (`sounddevice`) 热插拔断流问题 |
-| 输入法与注入 | `fcitx5` + 用户级 `ydotoold` 运行中（`$XDG_RUNTIME_DIR/.ydotool_socket`，权限 `0600` 归属 `zxg`）+ `wl-clipboard 2.3.0` | 权限与套接字已就绪，可通过 `wl-copy` + `ydotool` 原始键码实现跨应用稳定上屏 |
-| 截图与 OCR | `spectacle` / `grim` / `tesseract`（已含 `chi_sim`、`chi_tra`、`eng` 语言包）已装 | 直接用 `spectacle` + 系统 `tesseract` 做零依赖区域 OCR，避免 `rapidocr-onnxruntime` 与 `sherpa-onnx` 的 `libonnxruntime.so` ABI 冲突 |
-| 无障碍组件 | `orca` / `speech-dispatcher` / `at-spi2-registryd` 已装（`espeak-ng` 未装） | 经评估不适合作为主方案（见 2.5 节） |
-| 设备权限与 PATH | 用户 `zxg` 已在 `input` 组（gid 996）；`/home/zxg/.local/bin` 已在 `$PATH` | **无需 root** 即可通过 Linux 内核输入事件接口 **evdev** 监听全局按键按下/松开 |
-| Python 环境 | 系统 Python 3.14.10，`uv 0.11.17` 已装 | 用 `uv` 独立托管 Python 3.12 环境，确保 `sherpa-onnx` 预编译 wheel 100% 兼容 |
+| 系统与桌面 | Linux + KDE Plasma 6 (**Wayland**，合成器为 **KWin**) | 全局按键监听、取词与跨窗口粘贴均需原生适配 Wayland |
+| CPU / 内存 | 多核 x86_64 CPU（参考机为 24 线程 / 30GB RAM） | 本地跑 ONNX 模型（SenseVoiceSmall / Matcha-zh-en）速度极快（100~300ms） |
+| 音频栈 | PipeWire（需 `pw-record` / `pw-cat` / `pw-play`） | **直接通过 PipeWire 原生命令行管道采集与播放**，彻底规避 PortAudio (`sounddevice`) 热插拔断流问题 |
+| 输入法与注入 | `fcitx5` + 用户级 `ydotoold`（`$XDG_RUNTIME_DIR/.ydotool_socket`，权限 `0600` 归属当前用户）+ `wl-clipboard` | 可通过 `wl-copy` + `ydotool` 原始键码实现跨应用稳定上屏 |
+| 截图与 OCR | `spectacle` + `tesseract`（需安装 `chi_sim`、`eng` 语言包） | 直接用 `spectacle` + 系统 `tesseract` 做零依赖区域 OCR，避免 `rapidocr-onnxruntime` 与 `sherpa-onnx` 的 `libonnxruntime.so` ABI 冲突 |
+| 无障碍组件 | `orca` / `speech-dispatcher` / `at-spi2-registryd` | 经评估不适合作为主方案（见 2.5 节） |
+| 设备权限与 PATH | 当前用户加入 `input` 组；`~/.local/bin` 在 `$PATH` 中 | **无需 root** 即可通过 Linux 内核输入事件接口 **evdev** 监听全局按键按下/松开 |
+| Python 环境 | 安装 `uv`（独立托管 Python 3.12 虚拟环境） | 隔离于系统 Python 版本，确保 `sherpa-onnx` 预编译 wheel 100% 兼容 |
 
 ---
 
@@ -110,16 +110,16 @@ flowchart LR
 >    - `Meta+Shift+R`：停止朗读
 >    - `Meta+]`：跳过当前句
 >    - `Meta+Alt+=` / `Meta+Alt+-`：语速加快 / 减慢（步进 `±0.15x`）
-> 3. **安装路径**：代码与 `uv` 环境位于 `/home/zxg/code/github/voice-suite`，配置位于 `/home/zxg/.config/voice-suite/config.yaml`，密钥与代理位于 `/home/zxg/.config/voice-suite/env`（`0600`），CLI 软链至 `/home/zxg/.local/bin/`，用户服务位于 `/home/zxg/.config/systemd/user/`。
+> 3. **安装与目录约定（完全遵循 XDG 规范，不硬编码绝对路径）**：项目可克隆至任意目录，通过 `uv sync` + 安装脚本软链 CLI 至 `~/.local/bin/`；配置位于 `$XDG_CONFIG_HOME/voice-suite/config.yaml`（默认 `~/.config/voice-suite/config.yaml`），密钥与代理位于 `~/.config/voice-suite/env`（`0600`），模型缓存位于 `$XDG_CACHE_HOME/voice-suite/models/`，运行时状态位于 `$XDG_STATE_HOME/voice-suite/state.json`，用户服务位于 `~/.config/systemd/user/`。
 
 ---
 
 ## 4. Proposed Changes
 
-所有代码与依赖通过 `uv` 隔离安装在 `/home/zxg/code/github/voice-suite`，不修改系统 Python 3.14 或系统目录。
+所有代码位于仓库根目录，依赖通过 `uv` 隔离安装在项目 `.venv/` 中，不修改系统 Python 或全局目录；所有配置、缓存、状态、CLI 入口与 systemd 单元均采用相对路径、XDG 环境变量（`$XDG_*`）及 systemd 占位符（`%h` / `%t`），不硬编码特定用户路径。
 
 ### 4.1 项目基础、依赖与配置层
-#### [NEW] `/home/zxg/code/github/voice-suite/pyproject.toml`
+#### [NEW] `pyproject.toml`
 - `requires-python = ">=3.12,<3.13"`
 - 精简无冲突依赖（已移除 `sounddevice`、`rapidocr-onnxruntime`、`onnxruntime`）：
   - `evdev`
@@ -130,14 +130,14 @@ flowchart LR
   - `pyyaml`
   - `sherpa-onnx`
 - 开发依赖：`pytest`, `pytest-asyncio`
-- `[project.scripts]` 导出 5 个入口（安装后通过 `ln -sf /home/zxg/code/github/voice-suite/.venv/bin/voice-* /home/zxg/.local/bin/` 暴露）：
+- `[project.scripts]` 导出 5 个入口（安装脚本通过 `uv tool install --editable .` 或 `ln -sf "$PWD/.venv/bin/voice-*" "$HOME/.local/bin/"` 暴露至 `~/.local/bin/`）：
   - `voice-ptt-daemon = "voice_suite.ptt_daemon:main"`
   - `voice-tts-daemon = "voice_suite.tts.daemon:main"`
   - `voice-tts-ctl = "voice_suite.cli:tts_ctl_main"`
   - `voice-benchmark-stt = "voice_suite.benchmark:main"`
   - `voice-prepare-models = "voice_suite.models:main"`
 
-#### [NEW] `/home/zxg/.config/voice-suite/env`（模板文件，权限 `0600`）
+#### [NEW] `examples/env.example`（部署至 `~/.config/voice-suite/env`，权限 `0600`）
 ```bash
 # 按需填写至少一个云端 STT Key；不填则默认仅使用本地 SenseVoiceSmall
 GEMINI_API_KEY=
@@ -147,7 +147,7 @@ GROQ_API_KEY=
 HTTPS_PROXY=
 ```
 
-#### [NEW] `/home/zxg/.config/voice-suite/config.yaml`
+#### [NEW] `examples/config.example.yaml`（部署至 `~/.config/voice-suite/config.yaml`）
 完整规范化配置（含所有开关与默认值）：
 ```yaml
 network:
@@ -219,38 +219,38 @@ tts:
 ---
 
 ### 4.2 模型管理与 STT（语音输入）模块
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/models.py`
+#### [NEW] `src/voice_suite/models.py`
 - 提供 `voice-prepare-models` 命令，预先下载并校验（SHA-256）离线兜底模型至 `~/.cache/voice-suite/models/`，避免断网时首次加载失败：
   - **STT 本地模型**：`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17`（`model.int8.onnx` + `tokens.txt`）
   - **TTS 本地模型**：`matcha-icefall-zh-en.tar.bz2`（含 `model-steps-3.onnx`、`tokens.txt`、`lexicon.txt`、`espeak-ng-data/`、`dict/`）+ 独立声码器 `vocos-16khz-univ.onnx`
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/audio.py`
+#### [NEW] `src/voice_suite/audio.py`
 - 使用 `pw-record --format s16 --rate 16000 --channels 1 -` 子进程实时采集 PCM（若指定 `audio.input_target` 则传 `--target`）
 - 实现 `80 Hz` 高通滤波、松键尾段 `40ms` 裁剪、底噪门限 + 信噪比感知 RMS 归一化与峰值限幅、WAV 内存打包、40ms 轻提示音（`pw-play`）
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/stt/base.py`
+#### [NEW] `src/voice_suite/stt/base.py`
 - 定义 `STTResult(text: str, latency_ms: float, backend: str)`、`STTError` 异常类及 `STTBackend` 协议
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/stt/gemini.py`
+#### [NEW] `src/voice_suite/stt/gemini.py`
 - 使用 `httpx.AsyncClient` 直连 `POST {base_url}/models/{model}:generateContent`
 - 请求体包含 `system_instruction`（开发者中英混说/单字母缩写纠错提示 + `vocab` 词表）、`inline_data`（`mime_type: "audio/wav"` Base64）及 `generationConfig: {"temperature": 0.0, "thinkingConfig": {"thinkingBudget": 0}}`（关闭思考 token 确保 `<1.5s` 低延迟），自动剥离多余 Markdown 围栏
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/stt/qwen_asr.py`
+#### [NEW] `src/voice_suite/stt/qwen_asr.py`
 - 直连阿里云百炼 DashScope `POST {base_url}/chat/completions`（`model: "qwen3-asr-flash"`），按官方规范将 `role: "system"` 仅用于传入热词上下文文本，`user` 传入 `input_audio` Base64 Data URI
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/stt/groq_llm.py`
+#### [NEW] `src/voice_suite/stt/groq_llm.py`
 - Stage 1：`POST {base_url}/audio/transcriptions`（`whisper-large-v3-turbo` + `prompt` 词表提示）
 - Stage 2：`POST {base_url}/chat/completions`（`llama-3.3-70b-versatile`）结合 `vocab` 修正同音错字、英文开发术语与标点
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/stt/local_sensevoice.py`
+#### [NEW] `src/voice_suite/stt/local_sensevoice.py`
 - 封装 `sherpa_onnx.OfflineRecognizer.from_sense_voice(model=..., tokens=..., language="auto", use_itn=True)`，惰性加载并常驻内存
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/injector.py`
+#### [NEW] `src/voice_suite/injector.py`
 - 封装 `wl-copy` / `wl-paste`（全部强制 `timeout=0.5s`，优雅处理非零退出）
 - 写入 `wl-copy` 与 `wl-copy --primary` 后，调用 `ydotool key` 发送原始键码（默认 `Shift+Insert`: `42:1 110:1 110:0 42:0`）
 - 启动时健康检查 `$YDOTOOL_SOCKET` 可写性；若注入失败则保留文本在剪贴板并弹 `notify-send` 提示用户手动粘贴，不丢字
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/ptt_daemon.py`
+#### [NEW] `src/voice_suite/ptt_daemon.py`
 - 严格状态机：`IDLE -> RECORDING -> PROCESSING -> IDLE`（处理期间忽略误重按）
 - `evdev` 监听：过滤非键盘及虚拟 `ydotool`/`uinput` 设备，支持 `ENODEV` 自动重扫、60s 录音超时保护
 - 锁屏检查：调用 DBus `org.freedesktop.ScreenSaver.GetActive`，锁屏时拒绝录音和粘贴
@@ -259,22 +259,22 @@ tts:
 ---
 
 ### 4.3 TTS（跨窗口连续朗读）与 OCR 模块
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/tts/capture.py`
+#### [NEW] `src/voice_suite/tts/capture.py`
 - `capture_selection(state)`：通过 `wl-paste --primary --list-types` 与 `wl-paste --list-types`（`timeout=0.5s`）过滤非文本 MIME，结合 `(last_primary_hash, last_clipboard_hash)` 实现精准选区/剪贴板优先级，**绝不模拟 `Ctrl+C`**
 - `capture_ocr_region(lang)`：在 `$XDG_RUNTIME_DIR` 创建 `0600` 临时文件调用 `spectacle -r -b -n -o <tmp.png>`（用户按 `Esc` 取消返回空字符串），执行 `tesseract <tmp.png> stdout -l chi_sim+eng --psm 6`，`try/finally` 清理临时文件
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/tts/cleaner.py`
+#### [NEW] `src/voice_suite/tts/cleaner.py`
 - 开发者文本清洗与安全分句：
   - 代码围栏按 `code_block_mode` 处理（默认替换为“代码片段”）；去除 Markdown 标记（`#`、`**`、行内反引号）；`https?://\S+` 替换为“链接”
   - 敏感凭据守卫检测（`sk-`、`ghp_`、`BEGIN PRIVATE KEY` 等）
   - 安全分句正则：`(?<=[。！？!?]|(?<!\d)\.(?=\s|$))`（绝不拆碎 `v1.2.3`、`audio.py`、`foo.bar()`），单句上限 ~120 字
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/tts/engines.py`
+#### [NEW] `src/voice_suite/tts/engines.py`
 - 统一接口：`synthesize(text: str, speed: float) -> bytes`（固定返回 **24000 Hz, mono, int16 PCM**）
 - `EdgeTTSEngine`：收集单句 MP3 后用 `miniaudio.decode(..., output_format=SampleFormat.SIGNED16, nchannels=1, sample_rate=24000)` 转码；带 `2.5s` 单句超时 + `60s` 熔断器
 - `LocalSherpaTTSEngine`：加载 `OfflineTtsMatchaModelConfig`（含 `espeak-ng-data`、`dict_dir`、`vocos-16khz-univ.onnx`），将 16kHz float32 通过 `np.interp` 重采样至 24kHz `int16`
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/tts/daemon.py`
+#### [NEW] `src/voice_suite/tts/daemon.py`
 - 监听 `$XDG_RUNTIME_DIR/voice-tts.sock`（`umask 0o077`，权限 `0600`）
 - JSON-Lines UDS 协议：
   - 请求：`{"cmd": "speak"|"speak_text"|"toggle"|"stop"|"next"|"faster"|"slower", "text": "..."}`
@@ -284,21 +284,21 @@ tts:
   - 播放线程以 `20ms`（`960` 字节）切片写入 `pw-cat --playback --format s16 --rate 24000 --channels 1 -`；
   - 收到 `stop`/`next`/`speak`/`faster`/`slower` 时立即递增 `session_id`、丢弃过期缓冲、中止当前切片（`<50ms` 响应），`faster`/`slower` 持久化至 `~/.local/state/voice-suite/state.json` 并从当前句/下一句按新语速续播
 
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/cli.py`
+#### [NEW] `src/voice_suite/cli.py`
 - `tts_ctl_main()`：解析 `speak | ocr | toggle | stop | next | faster | slower`；其中 `ocr` 子命令在客户端进程内直接运行 `capture_ocr_region()` 再发送 `speak_text` 给守护进程（确保 `spectacle` 继承完整 GUI 会话环境）
 
 ---
 
 ### 4.4 实测对比、KDE 快捷键与 Systemd 集成
-#### [NEW] `/home/zxg/code/github/voice-suite/src/voice_suite/benchmark.py`
+#### [NEW] `src/voice_suite/benchmark.py`
 - 交互式实测工具（`voice-benchmark-stt`）：录一段中英混说语音，并行调用所有已配置 Key 的云端后端 + 本地 SenseVoice，输出耗时与识别结果对比表。
 
-#### [NEW] `/home/zxg/code/github/voice-suite/scripts/install_kde_shortcuts.sh`
-- 在 `~/.local/share/applications/` 生成 7 个 `voice-tts-*.desktop` 文件（`NoDisplay=true`、`StartupNotify=false`、`X-KDE-GlobalAccel-CommandShortcut=true`、`Exec=/home/zxg/.local/bin/voice-tts-ctl <subcmd>`）
+#### [NEW] `scripts/install_kde_shortcuts.sh`
+- 在 `${XDG_DATA_HOME:-$HOME/.local/share}/applications/` 动态生成 7 个 `voice-tts-*.desktop` 文件（`NoDisplay=true`、`StartupNotify=false`、`X-KDE-GlobalAccel-CommandShortcut=true`，`Exec` 由脚本按 `$HOME/.local/bin/voice-tts-ctl <subcmd>` 运行时展开，不硬编码用户名）
 - 使用 `kwriteconfig6 --file kglobalshortcutsrc` 注册不冲突的默认快捷键，并调用 `qdbus6 org.kde.KWin /KWin reconfigure`
 
-#### [NEW] `~/.config/systemd/user/voice-ptt.service` & `voice-tts.service`
-两个用户服务均严格声明图形会话依赖与环境变量：
+#### [NEW] `systemd/voice-ptt.service` & `systemd/voice-tts.service`（安装至 `~/.config/systemd/user/`）
+两个用户服务均严格使用 systemd 标准占位符（`%h` 表示用户主目录、`%t` 表示 `$XDG_RUNTIME_DIR`），零硬编码路径：
 ```ini
 [Unit]
 PartOf=graphical-session.target
@@ -309,7 +309,7 @@ ConditionEnvironment=WAYLAND_DISPLAY
 Type=simple
 EnvironmentFile=-%h/.config/voice-suite/env
 Environment=YDOTOOL_SOCKET=%t/.ydotool_socket
-ExecStart=/home/zxg/.local/bin/voice-ptt-daemon   # 或 voice-tts-daemon
+ExecStart=%h/.local/bin/voice-ptt-daemon   # 或 %h/.local/bin/voice-tts-daemon
 Restart=on-failure
 RestartSec=2
 
@@ -323,7 +323,6 @@ WantedBy=graphical-session.target
 
 ### 5.1 自动化测试
 ```bash
-cd /home/zxg/code/github/voice-suite
 uv run pytest tests/
 ```
 所有测试均 mock 外部子进程/网络/DBus 边界，覆盖：
