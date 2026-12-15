@@ -54,4 +54,6 @@ tts:
   # 可选值: summarize | read
   code_block_mode: "summarize"
   secret_guard: true
+  # 可选值: rapidocr | tesseract
+  ocr_engine: "rapidocr"
   ocr_lang: "chi_sim+eng"

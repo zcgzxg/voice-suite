@@ -102,7 +102,7 @@ def test_capture_ocr_region_cancel_returns_empty_and_cleans_temp(monkeypatch, tm
     assert list(tmp_path.glob("voice-ocr-*.png")) == []
 
 
-def test_capture_ocr_region_success_and_cleanup(monkeypatch, tmp_path: Path) -> None:
+def test_capture_ocr_region_tesseract_success_and_cleanup(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
 
     def fake_run(cmd, capture_output=True, check=False):
@@ -117,7 +117,28 @@ def test_capture_ocr_region_success_and_cleanup(monkeypatch, tmp_path: Path) -> 
         raise AssertionError(f"Unexpected cmd: {cmd}")
 
     monkeypatch.setattr(cap_mod.subprocess, "run", fake_run)
-    assert capture_ocr_region("chi_sim+eng") == "识别结果 Hello"
+    assert capture_ocr_region("chi_sim+eng", engine="tesseract") == "识别结果 Hello"
+    assert list(tmp_path.glob("voice-ocr-*.png")) == []
+
+
+def test_capture_ocr_region_rapidocr_default_and_line_merge(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+
+    def fake_run(cmd, capture_output=True, check=False):
+        assert cmd[0] == "spectacle"
+        out_path = Path(cmd[cmd.index("-o") + 1])
+        out_path.write_bytes(b"fake-png-bytes")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    fake_boxes = [
+        [[[10, 10], [200, 10], [200, 34], [10, 34]], "正在安装", 0.99],
+        [[[210, 12], [400, 12], [400, 34], [210, 34]], "rapidocr", 0.98],
+        [[[10, 50], [100, 50], [100, 74], [10, 74]], "Hello", 0.99],
+        [[[110, 52], [200, 52], [200, 74], [110, 74]], "World", 0.99],
+    ]
+    monkeypatch.setattr(cap_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(cap_mod, "_RAPIDOCR_ENGINE", lambda _path: (fake_boxes, None))
+    assert capture_ocr_region() == "正在安装rapidocr\nHello World"
     assert list(tmp_path.glob("voice-ocr-*.png")) == []
 
 

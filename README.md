@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **基于 `fcitx5-vinput` 的开发语境语音输入（STT Provider）**：复用 `fcitx5-vinput` 负责系统级热键、录音采集与 Fcitx5 原生上屏；`voice-suite` 提供自定义批处理 Provider（`stream: false`），内置 80 Hz 高通滤波、自适应尾音裁剪与信噪比感知动态增益（AGC），支持阿里云百炼 `qwen3-asr-flash`（推荐中英混合开发场景）、Gemini（`gemini-2.5-flash` / `gemini-3.5-flash`）、Groq（`whisper-large-v3-turbo` + `llama-3.3-70b-versatile`）以及本地 `sherpa-onnx` SenseVoiceSmall 自动离线兜底，并提供 `voice-benchmark-stt` 多后端实测对比工具。
-- **纯 `asyncio` 跨窗口连续朗读（TTS）**：独立用户级守护进程 `voice-tts-daemon` 与控制客户端 `voice-tts-ctl`，支持 Wayland Primary Selection / 剪贴板只读分级取词（严禁模拟 `Ctrl+C`）与 `spectacle + tesseract` 区域 OCR 朗读；内置敏感凭据守卫（命中密钥强制本地合成）、开发者文本结构保护分句、`edge-tts`（24 kHz）按句预合成 + 本地 `sherpa-onnx` Matcha-zh-en（16 kHz 原生采样率）熔断自动兜底，支持开始/停止、跳句与 5 档循环调速（`1.0x`–`2.0x`）。
+- **纯 `asyncio` 跨窗口连续朗读（TTS）**：独立用户级守护进程 `voice-tts-daemon` 与控制客户端 `voice-tts-ctl`，支持 Wayland Primary Selection / 剪贴板只读分级取词（严禁模拟 `Ctrl+C`）与 `spectacle + RapidOCR`（本地 PaddleOCR PP-OCRv4 ONNX，保留 `tesseract` 可选兜底）区域 OCR 朗读；内置敏感凭据守卫（命中密钥强制本地合成）、开发者文本结构保护分句、`edge-tts`（24 kHz）按句预合成 + 本地 `sherpa-onnx` Matcha-zh-en（16 kHz 原生采样率）熔断自动兜底，支持开始/停止、跳句与 5 档循环调速（`1.0x`–`2.0x`）。
 
 ## 系统前置依赖
 

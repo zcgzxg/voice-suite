@@ -82,6 +82,7 @@ def tts_ctl_main(argv: list[str] | None = None) -> int:
             text = capture_ocr_region(
                 lang=config.tts.ocr_lang,
                 max_bytes=config.tts.max_text_bytes,
+                engine=config.tts.ocr_engine,
             )
         except Exception as exc:
             print(f"[voice-tts-ctl] OCR error: {exc}", file=sys.stderr)

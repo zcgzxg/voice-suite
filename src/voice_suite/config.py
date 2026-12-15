@@ -100,6 +100,7 @@ class TTSConfig:
     max_text_bytes: int = 102400
     code_block_mode: str = "summarize"
     secret_guard: bool = True
+    ocr_engine: str = "rapidocr"
     ocr_lang: str = "chi_sim+eng"
 
 
@@ -209,6 +210,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         max_text_bytes=int(tts_d.get("max_text_bytes", tts_defaults.max_text_bytes)),
         code_block_mode=str(tts_d.get("code_block_mode", tts_defaults.code_block_mode)),
         secret_guard=bool(tts_d.get("secret_guard", tts_defaults.secret_guard)),
+        ocr_engine=str(tts_d.get("ocr_engine", tts_defaults.ocr_engine)),
         ocr_lang=str(tts_d.get("ocr_lang", tts_defaults.ocr_lang)),
     )
 

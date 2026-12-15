@@ -120,11 +120,102 @@ async def capture_selection(state: SelectionState, max_bytes: int = 102400) -> s
     return chosen_text
 
 
-def capture_ocr_region(lang: str = "chi_sim+eng", max_bytes: int = 102400) -> str:
-    """Capture a screen region via KDE Spectacle and OCR it via Tesseract.
+_RAPIDOCR_ENGINE: object | None = None
+
+
+def _merge_rapidocr_results(results: list[object] | None) -> str:
+    """Group RapidOCR text boxes into visual lines and join them cleanly."""
+    if not results:
+        return ""
+
+    entries: list[tuple[float, float, float, str]] = []
+    for item in results:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        box, raw_text = item[0], item[1]
+        text = str(raw_text).strip()
+        if not text:
+            continue
+        if isinstance(box, (list, tuple)) and len(box) >= 4:
+            xs = [float(pt[0]) for pt in box]
+            ys = [float(pt[1]) for pt in box]
+            y_mid = (min(ys) + max(ys)) / 2.0
+            height = max(max(ys) - min(ys), 1.0)
+            x_min = min(xs)
+        else:
+            y_mid = float(len(entries)) * 100.0
+            height = 20.0
+            x_min = 0.0
+        entries.append((y_mid, x_min, height, text))
+
+    if not entries:
+        return ""
+
+    entries.sort(key=lambda e: (e[0], e[1]))
+    lines: list[list[tuple[float, float, float, str]]] = []
+    for entry in entries:
+        y_mid, _x_min, height, _text = entry
+        if lines:
+            prev_line = lines[-1]
+            line_y = sum(item[0] for item in prev_line) / len(prev_line)
+            line_h = max(max(item[2] for item in prev_line), height)
+            if abs(y_mid - line_y) <= line_h * 0.6:
+                prev_line.append(entry)
+                continue
+        lines.append([entry])
+
+    merged_lines: list[str] = []
+    for line in lines:
+        line.sort(key=lambda e: e[1])
+        buf = line[0][3]
+        for seg in line[1:]:
+            part = seg[3]
+            if buf and part and buf[-1].isascii() and buf[-1].isalnum() and part[0].isascii() and part[0].isalnum():
+                buf = f"{buf} {part}"
+            else:
+                buf = f"{buf}{part}"
+        merged_lines.append(buf)
+    return "\n".join(merged_lines).strip()
+
+
+def _ocr_with_rapidocr(image_path: Path) -> str:
+    """Run local PaddleOCR PP-OCRv4 ONNX inference via rapidocr-onnxruntime."""
+    global _RAPIDOCR_ENGINE
+    if _RAPIDOCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _RAPIDOCR_ENGINE = RapidOCR()
+    results, _ = _RAPIDOCR_ENGINE(str(image_path))  # type: ignore[operator]
+    return _merge_rapidocr_results(results)
+
+
+def _ocr_with_tesseract(image_path: Path, lang: str) -> str:
+    """Run Tesseract CLI OCR on an image file."""
+    try:
+        tess = subprocess.run(
+            ["tesseract", str(image_path), "stdout", "-l", lang, "--psm", "6"],
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("`tesseract` is not installed or not in PATH.") from exc
+
+    if tess.returncode != 0:
+        err_msg = tess.stderr.decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(f"tesseract failed (rc={tess.returncode}): {err_msg}")
+    return tess.stdout.decode("utf-8", errors="ignore").strip()
+
+
+def capture_ocr_region(
+    lang: str = "chi_sim+eng",
+    max_bytes: int = 102400,
+    *,
+    engine: str = "rapidocr",
+) -> str:
+    """Capture a screen region via KDE Spectacle and OCR it via RapidOCR or Tesseract.
 
     Returns "" silently if the user cancels Spectacle (Esc -> non-zero exit & 0-byte file).
-    Raises RuntimeError if spectacle/tesseract is missing or fails unexpectedly.
+    Raises RuntimeError if spectacle or the selected OCR backend fails unexpectedly.
     """
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     fd, tmp_name = tempfile.mkstemp(prefix="voice-ocr-", suffix=".png", dir=runtime_dir)
@@ -151,23 +242,19 @@ def capture_ocr_region(lang: str = "chi_sim+eng", max_bytes: int = 102400) -> st
         if file_size == 0:
             return ""
 
-        try:
-            tess = subprocess.run(
-                ["tesseract", str(tmp_path), "stdout", "-l", lang, "--psm", "6"],
-                capture_output=True,
-                check=False,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError("`tesseract` is not installed or not in PATH.") from exc
+        selected = (engine or "rapidocr").strip().lower()
+        if selected == "tesseract":
+            text = _ocr_with_tesseract(tmp_path, lang)
+        else:
+            try:
+                text = _ocr_with_rapidocr(tmp_path)
+            except ImportError:
+                text = _ocr_with_tesseract(tmp_path, lang)
 
-        if tess.returncode != 0:
-            err_msg = tess.stderr.decode("utf-8", errors="ignore").strip()
-            raise RuntimeError(f"tesseract failed (rc={tess.returncode}): {err_msg}")
-
-        raw_out = tess.stdout
-        if len(raw_out) > max_bytes:
-            raw_out = raw_out[:max_bytes]
-        return raw_out.decode("utf-8", errors="ignore").strip()
+        encoded = text.encode("utf-8")
+        if len(encoded) > max_bytes:
+            encoded = encoded[:max_bytes]
+        return encoded.decode("utf-8", errors="ignore").strip()
     finally:
         try:
             tmp_path.unlink(missing_ok=True)

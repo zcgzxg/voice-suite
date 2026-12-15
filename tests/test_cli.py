@@ -22,7 +22,7 @@ def test_cli_missing_socket_returns_1(monkeypatch, tmp_path: Path, capsys) -> No
 def test_cli_ocr_cancel_exits_zero_silently(monkeypatch, tmp_path: Path, capsys) -> None:
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-    monkeypatch.setattr(cli_mod, "capture_ocr_region", lambda lang, max_bytes: "")
+    monkeypatch.setattr(cli_mod, "capture_ocr_region", lambda lang, max_bytes, engine="rapidocr": "")
 
     rc = cli_mod.tts_ctl_main(["ocr"])
     assert rc == 0
@@ -42,7 +42,7 @@ def test_cli_subcommands_send_expected_uds_payloads(monkeypatch, tmp_path: Path)
         return {"ok": True, "status": "ok", "speed": 1.25, "error": None}
 
     monkeypatch.setattr(cli_mod, "send_uds_command", fake_send)
-    monkeypatch.setattr(cli_mod, "capture_ocr_region", lambda lang, max_bytes: "OCR 文本")
+    monkeypatch.setattr(cli_mod, "capture_ocr_region", lambda lang, max_bytes, engine="rapidocr": "OCR 文本")
 
     assert cli_mod.tts_ctl_main(["speak"]) == 0
     assert cli_mod.tts_ctl_main(["next"]) == 0
