@@ -34,7 +34,7 @@
 *   **复用 Fcitx5 原生上屏链路**：通过 `fcitx5-vinput` 自定义批处理 Provider 接口接入 STT，无需 `evdev`、`input` 组、`ydotoold` 或剪贴板粘贴即可在支持 Fcitx5 Wayland IM 的应用中直接上屏。
 *   **中英混合 STT 与多后端实测对比**：支持在 Gemini 2.5 Flash、阿里云百炼 `qwen3-asr-flash`、Groq（`whisper-large-v3-turbo` + LLM 纠错）及本地 `sherpa-onnx` SenseVoiceSmall 四个后端间通过配置切换，支持个人开发词表（`vocab`），并提供命令行实测对比工具。
 *   **轻声说话音频前处理**：对原始 PCM 执行高通滤波、自适应尾音裁剪与信噪比感知动态增益归一化，避免截断轻声辅音，并过滤 `< 0.25s` 的无效短音频。
-*   **只读分级取词与跨窗口连续朗读**：在任意窗口通过 Wayland Primary Selection、普通剪贴板或屏幕框选 OCR 获取文本，严禁模拟 `Ctrl+C`；默认使用 `edge-tts` 按句预合成连续朗读，控制指令（开始/停止、跳句、循环调速）抢占响应目标 `< 50 ms`。
+*   **只读分级取词与跨窗口连续朗读**：在任意窗口通过 Wayland Primary Selection、普通剪贴板或屏幕框选 OCR 获取文本，严禁模拟 `Ctrl+C`；支持云端 24 kHz 引擎（`edge-tts` 或阿里云百炼 `qwen3-tts-flash`）按句预合成连续朗读，控制指令（开始/停止、跳句、循环调速）抢占响应目标 `< 50 ms`。
 *   **离线自动兜底与隐私保护**：云端 STT 超时或异常时自动降级本地 SenseVoiceSmall；云端 TTS 超时触发熔断并立即改用本地 `sherpa-onnx` Matcha-zh-en 续播（不丢句）；待朗读文本命中敏感凭据模式时强制使用本地 TTS。
 *   **XDG 路径参数化与环境隔离**：全部 Python 依赖通过 `uv` 隔离在项目 `.venv/`，所有配置、缓存、状态与 systemd 服务使用 XDG 环境变量及 `%h`/`%E` 占位符。
 
@@ -85,7 +85,7 @@
 ### CUJ 5: 含敏感凭据文本或断网时的 TTS 隐私保护与离线兜底
 
 *   **Given**: `voice-tts.service` 正在运行，`tts.secret_guard` 与 `tts.fallback_to_local` 均为 `true`，本地 `Matcha-zh-en` 模型与声码器已预下载。
-*   **When**: 用户触发朗读一段包含 API Key 或私钥头（如 `sk-...`、`AIza...`、`ghp_...`、`BEGIN PRIVATE KEY`）的文本；或在朗读普通文本期间网络中断导致 `edge-tts` 单句合成超时。
+*   **When**: 用户触发朗读一段包含 API Key 或私钥头（如 `sk-...`、`AIza...`、`ghp_...`、`BEGIN PRIVATE KEY`）的文本；或在朗读普通文本期间网络中断导致云端 TTS（`edge-tts` / `qwen_tts`）单句合成超时。
 *   **Then**: 命中敏感凭据的文本不发送任何网络请求，直接由本地 `Matcha-zh-en` 合成朗读；网络中断时单句超时触发熔断，当前超时句立即改由本地模型重新合成，后续句子在熔断窗口内直接由本地模型连续播放，无丢句或卡死。
 
 ### CUJ 6: 多 STT 后端实测对比
@@ -116,12 +116,12 @@
 *   **公共组件**：`voice-prepare-models`（离线模型预下载与 SHA-256 校验）。
 *   **XDG 路径约定**：
     *   配置：`$XDG_CONFIG_HOME/voice-suite/config.yaml`（默认 `$HOME/.config/voice-suite/config.yaml`）
-    *   密钥与代理：`$XDG_CONFIG_HOME/voice-suite/env`（权限 `0600`；**仅由 `voice-stt-provider` 与 `voice-benchmark-stt` 在启动时按需读取**，`voice-tts.service` 不加载此文件，避免将 STT API Key 暴露给 TTS 守护进程及其子进程）
+    *   密钥与代理：`$XDG_CONFIG_HOME/voice-suite/env`（权限 `0600`；由 `voice-stt-provider`、`voice-benchmark-stt` 及 `voice-tts-daemon` 在启动时通过 `load_env_file` 按需读取，支持 `qwen_tts` 复用 `DASHSCOPE_API_KEY`）
     *   模型缓存：`$XDG_CACHE_HOME/voice-suite/models/`
     *   运行时状态与套接字：`$XDG_STATE_HOME/voice-suite/state.json`、`$XDG_RUNTIME_DIR/voice-tts.sock`（`0600`）
 *   **网络与代理策略**：
-    *   `config.yaml` 中的 `network.proxy` 非空时优先使用；留空时依次回退读取进程环境变量（及 STT 侧读取的 `env` 文件）中的 `HTTPS_PROXY` / `ALL_PROXY`。
-    *   云端 STT 使用 `httpx[socks]`（默认 `connect_timeout_s: 3.0`、`read_timeout_s: 8.0`，同时支持 `http://`、`https://` 与 `socks5://`）。
+    *   `config.yaml` 中的 `network.proxy` 非空时优先使用；留空时依次回退读取进程环境变量（及 `env` 文件）中的 `HTTPS_PROXY` / `ALL_PROXY`。
+    *   云端 STT 与 `QwenTTSEngine` 使用 `httpx[socks]`（同时支持 `http://`、`https://` 与 `socks5://`）。
     *   **TTS（`edge-tts`）仅支持 `http://` / `https://` 代理**：由于 `edge-tts` 底层 `aiohttp` 原生不支持 `socks5://`，当解析得到的代理协议为 `socks5://` 或 `socks5h://` 时，`EdgeTTSEngine` 不向 `edge-tts` 传入代理（改为直连并在 `stderr` 记录一次告警），无需额外引入 `aiohttp-socks`。
 
 ### 子系统 1：基于 `fcitx5-vinput` 的 STT 自定义 Provider
@@ -176,7 +176,7 @@ flowchart LR
     CAP --> G0["敏感凭据守卫（清洗前）\n命中密钥强制切本地 TTS"]
     G0 --> E["开发者文本清洗与结构保护分句\n保留 v1.2.3 / audio.py / foo.bar"]
     E --> F{"asyncio 播放任务\n预合成 1 句 + 引擎原生采样率"}
-    F -->|"主引擎 2.5s 超时 + 60s 熔断\n超时句立即本地重试"| H["EdgeTTSEngine\nHTTP 代理 / 24kHz int16"]
+    F -->|"云端主引擎超时 + 60s 熔断\n超时句立即本地重试并告警"| H["EdgeTTSEngine / QwenTTSEngine\n24kHz int16"]
     F -->|"断网 / 熔断 / 含密钥"| I["LocalSherpaTTSEngine\nMatcha 原生 16kHz int16"]
     H --> J["asyncio 子进程管道\npw-cat --playback --raw --rate N"]
     I --> J
@@ -194,7 +194,7 @@ flowchart LR
 
 #### 2. 敏感凭据守卫、开发者文本清洗与结构保护分句
 
-*   **凭据守卫（`secret_guard: true`，在文本清洗前执行）**：对原始文本匹配明确的有界正则集合：`\bsk-[A-Za-z0-9_-]{16,}`、`\bAIza[0-9A-Za-z_-]{30,}`、`\bgsk_[A-Za-z0-9]{20,}`、`\bghp_[A-Za-z0-9]{30,}`、`\bgithub_pat_[A-Za-z0-9_]{20,}`、`\bAKIA[0-9A-Z]{16}\b`、`-----BEGIN [A-Z ]*PRIVATE KEY-----`、`://[^/\s:@]+:[^/\s@]+@`。命中任一模式即标记本次会话强制仅使用本地 TTS，不发往 `edge-tts`。
+*   **凭据守卫（`secret_guard: true`，在文本清洗前执行）**：对原始文本匹配明确的有界正则集合：`\bsk-[A-Za-z0-9_-]{16,}`、`\bAIza[0-9A-Za-z_-]{30,}`、`\bgsk_[A-Za-z0-9]{20,}`、`\bghp_[A-Za-z0-9]{30,}`、`\bgithub_pat_[A-Za-z0-9_]{20,}`、`\bAKIA[0-9A-Z]{16}\b`、`-----BEGIN [A-Z ]*PRIVATE KEY-----`、`://[^/\s:@]+:[^/\s@]+@`。命中任一模式即标记本次会话强制仅使用本地 TTS，不发往云端引擎（`edge-tts` / `qwen_tts`）。
 *   **开发者文本清洗**：
     1. 按 `code_block_mode` 处理 Markdown 代码围栏（含未闭合围栏）：默认 `summarize` 替换为“代码片段”，`read` 仅剥离围栏标记行；
     2. 合并 OCR/终端单换行硬折行（保留 `\n\n` 段落分隔）；
@@ -205,7 +205,8 @@ flowchart LR
 #### 3. 纯 `asyncio` 音频管线、原生采样率 `pw-cat` 与 UDS 协议
 
 *   **异步统一引擎协议**：所有引擎实现 `TTSEngine` 协议，暴露只读属性 `sample_rate: int` 与 `async def synthesize(self, text: str, speed: float) -> bytes`（返回单声道 `int16` PCM）：
-    *   `EdgeTTSEngine`（`sample_rate = 24000`）：使用 `edge-tts>=7.3.0` 按 `rate = f"{round((speed - 1.0) * 100):+d}%"` 收集单句 MP3，经 `asyncio.to_thread(miniaudio.decode, ...)` 解码为 24 kHz mono `int16`；`edge_tts.exceptions.NoAudioReceived`（纯标点片段）返回 `b""` 且**不触发熔断**；单句超时 `2.5s` 或网络异常触发 `60s` 熔断，且**触发超时的当前句立即改由本地引擎重新合成**（不丢句）。
+    *   `EdgeTTSEngine`（`sample_rate = 24000`）：使用 `edge-tts>=7.3.0` 按 `rate = f"{round((speed - 1.0) * 100):+d}%"` 收集单句 MP3，经 `asyncio.to_thread(miniaudio.decode, ...)` 解码为 24 kHz mono `int16`；`edge_tts.exceptions.NoAudioReceived`（纯标点片段）返回 `b""` 且**不触发熔断**；单句超时（`edge_timeout_s`）或网络异常触发 `60s` 熔断，并在 `stderr` 记录降级告警，**触发超时的当前句立即改由本地引擎重新合成**（不丢句）。
+    *   `QwenTTSEngine`（`sample_rate = 24000`，`tts.engine: "qwen_tts"`）：复用 `DASHSCOPE_API_KEY` 与 `httpx[socks]`，以 `X-DashScope-SSE: enable` 流式调用阿里云百炼 `qwen3-tts-flash`（`/api/v1/services/aigc/multimodal-generation/generation`，支持工作空间域名），原生透传 `parameters.speech_rate`（限幅 `0.5`–`2.0`）与 `voice`（如 `Cherry`、`Serena`、`Ethan`、`Maia` 等），自动剥离首个 SSE 音频块的 RIFF/WAVE 头并拼接输出 24 kHz mono `int16` PCM；单句超时（默认 `10.0s`）或异常同样触发熔断并降级本地引擎。
     *   `LocalSherpaTTSEngine`（`sample_rate = 16000`，使用模型原生采样率，不做 `np.interp` 重采样）：加载 `OfflineTtsMatchaModelConfig`（使用 `acoustic_model`、`vocoder`、`tokens`、`lexicon`、`data_dir` 与 `rule_fsts`，不使用废弃的 `dict_dir`），通过 `asyncio.to_thread` 执行推理，经 `np.clip(samples, -1.0, 1.0) * 32767` 量化为 `int16`。
 *   **纯 `asyncio` 抢占与状态机**：守护进程完全运行在 `asyncio` 事件循环中（无阻塞 `queue.Queue`、无独立播放线程、无 20 ms 手动切片）。维护 `(sentences, current_idx, is_speaking, session_id)`：
     *   播放协程按序合成并播放 `current_idx`，同时以可取消 `asyncio.Task` 预合成 `current_idx + 1`（1 句前瞻）；通过 `asyncio.create_subprocess_exec("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(engine.sample_rate), "--channels", "1", "-")` 按当前引擎原生采样率写入 PCM。
@@ -226,7 +227,7 @@ flowchart LR
     *   通过 `systemctl --user restart plasma-kglobalaccel.service` 刷新快捷键缓存（而非仅调用 `KWin reconfigure`）。
 *   **Systemd 用户服务**：仅部署 `voice-tts.service`（STT 生命周期由 `fcitx5` / `fcitx5-vinput` 管理），包含完整 `[Unit]` / `[Service]` / `[Install]` 节段：
     *   `PartOf=graphical-session.target`、`After=graphical-session.target plasma-kwin_wayland.service pipewire.service pipewire-pulse.service`（不使用 `ConditionEnvironment=WAYLAND_DISPLAY`，避免 KWin 晚于 systemd 条件求值导出变量导致服务被永久跳过）；
-    *   **不配置 `EnvironmentFile`**，确保 STT API Key 不会泄露至 TTS 守护进程；
+    *   不在 systemd 单元中硬编码密钥（`voice-tts-daemon` 在启动时由代码加载 `0600` 的 `$XDG_CONFIG_HOME/voice-suite/env` 以支持 `qwen_tts`）；
     *   `Type=simple`、`ExecStart=%h/.local/bin/voice-tts-daemon`、`Restart=on-failure`、`RestartSec=2`、`WantedBy=graphical-session.target`。
 
 ## Alternatives Considered
@@ -267,16 +268,16 @@ flowchart LR
 *   **Cons**: 纯云端在断网、代理异常或配额用尽时完全不可用；纯本地 SenseVoiceSmall 对中式口音英文开发术语与单字母缩写的识别率（待实测假设）预计低于原生音频大模型，且缺少横向对比能力难以评估最优后端。
 *   **Reason for Rejection**: 采用多云端可切换 + 本地 SenseVoiceSmall 自动兜底 + 对比工具，兼顾开发语境识别与断网可用性。
 
-### Alternative G: 使用付费官方云端 TTS API 或纯本地 Matcha-zh-en（替代 `edge-tts`），以及使用 D-Bus 替代 UDS
+### Alternative G: 仅使用纯本地 Matcha-zh-en，以及使用 D-Bus 替代 UDS
 
-*   **Pros**: 官方付费云端 TTS 协议稳定；纯本地 `Matcha-zh-en` 无网络延迟与外部依赖；D-Bus 与 KDE 生态原生集成。
-*   **Cons**: 官方云端 TTS 持续产生按字计费成本；纯本地 `Matcha-zh-en` 在长文朗读自然度上通常弱于神经云端语音；D-Bus 需引入 `dbus-next`/`pydbus` 依赖与 introspection 样板，而单用户本地控制通过 `0600` UDS JSON-Lines 即可满足。
-*   **Reason for Rejection**: 默认采用 `edge-tts`（零成本）配合 `60s` 熔断自动降级本地 `Matcha-zh-en`，并以轻量 UDS 协议保持最小依赖面。
+*   **Pros**: 纯本地 `Matcha-zh-en` 无网络延迟与外部依赖；D-Bus 与 KDE 生态原生集成。
+*   **Cons**: 纯本地 `Matcha-zh-en`（16 kHz 3-step）在长文朗读与高倍速下的自然度和可懂度明显弱于云端神经语音；D-Bus 需引入 `dbus-next`/`pydbus` 依赖与 introspection 样板，而单用户本地控制通过 `0600` UDS JSON-Lines 即可满足。
+*   **Reason for Rejection**: 保留 `edge-tts`（零成本默认）并支持阿里云百炼 `qwen_tts`（`qwen3-tts-flash`，国内低延迟高自然度，复用现有百炼 Key），配合 `60s` 熔断自动降级本地 `Matcha-zh-en`，并以轻量 UDS 协议保持最小依赖面。
 
 ## Non-Functional Requirements
 
 *   **Security & Privacy**:
-    *   STT API Key 与代理模板集中存放于 `$XDG_CONFIG_HOME/voice-suite/env`（权限 `0600`），不写入仓库或 `config.yaml`；`voice-tts.service` 不加载该文件，隔离 TTS 与 STT 密钥边界。
+    *   云端 API Key 与代理模板集中存放于 `$XDG_CONFIG_HOME/voice-suite/env`（权限 `0600`），不写入仓库或 `config.yaml`，由 `voice-stt-provider`、`voice-benchmark-stt` 及 `voice-tts-daemon`（仅在启用 `qwen_tts` 时使用 `DASHSCOPE_API_KEY`）在启动时加载。
     *   TTS UDS 套接字 `$XDG_RUNTIME_DIR/voice-tts.sock`（`0600`）与 OCR 临时截图（`0600`，`try/finally` 删除）仅当前用户可访问。
     *   `tts.secret_guard: true` 在文本清洗前拦截密钥模式并强制改用本地 Matcha 合成；所有 `stderr`/journald 日志禁止输出用户识别原文或待朗读原文。
     *   云端 STT 音频会发送至所选服务商：使用 Gemini API 时，Google AI Studio 免费层数据按条款可能用于模型改进；如需避免数据用于训练，需绑定付费计费层（如 Google AI Pro 附赠抵扣金）或切换至本地 `local_sensevoice`。
@@ -293,8 +294,8 @@ flowchart LR
 | 风险 / 边界 | 影响 | 缓解措施 |
 | :--- | :--- | :--- |
 | **`fcitx5-vinput` Debian 兼容或契约偏差** | STT 无法安装或无法在 Zed/VS Code/Konsole 提交文本 | 作为 Phase 0 前置 Spike 实机验证后再实施 STT 集成；`provider.py` 同时兼容 `VINPUT_ASR_AUDIO_PATH` 与 `stdin` PCM |
-| **`edge-tts` 非官方端点失效或限流** | 云端 TTS 持续 401/403 或超时 | `2.5s` 超时 + `60s` 熔断自动降级本地 `Matcha-zh-en`，且当前超时句立即本地重试；支持配置 `tts.engine: "local"` 纯离线运行 |
-| **`secret_guard` 正则漏报** | 未匹配规则的专有源码或自定义凭据发往 `edge-tts` | 覆盖主流密钥前缀（含本套件自身的 `AIza`/`gsk_`）与私钥/带密码 URL；高敏场景可切 `tts.engine: "local"` |
+| **`edge-tts` 非官方端点失效或限流** | 云端 TTS 持续 401/403 或超时 | 超时 + `60s` 熔断自动降级本地 `Matcha-zh-en` 并输出 `stderr` 告警，且当前超时句立即本地重试；支持切换 `tts.engine: "qwen_tts"`（阿里云百炼 `qwen3-tts-flash`）或 `tts.engine: "local"` 纯离线运行 |
+| **`secret_guard` 正则漏报** | 未匹配规则的专有源码或自定义凭据发往云端 TTS | 覆盖主流密钥前缀（含本套件自身的 `AIza`/`gsk_`）与私钥/带密码 URL；高敏场景可切 `tts.engine: "local"` |
 | **输入载荷过大（长录音 / 大剪贴板）** | 超出云端 API 载荷上限或引发内存/正则卡顿 | STT 录音硬截断 `60s`（`1.92 MB`）；TTS 选区/剪贴板/OCR 文本硬截断 `100 KB` |
 | **终端误执行换行符 / LLM 幻觉文本** | STT 识别文本含 `\n` 在终端直接触发执行 | `voice-stt-provider` 输出前强制替换 `\r`/`\n` 为空格并去除首尾空白 |
 | **PipeWire 路由切换或 `pw-cat` 异常退出** | TTS 播放中断或管道写入 `BrokenPipeError` | 每次播放/抢占按需启停 `pw-cat`，捕获 `BrokenPipeError` 清理子进程并恢复空闲态 |
@@ -337,7 +338,7 @@ flowchart LR
 #### 2. `examples/env.example` (Create)
 
 *   **Type / Scope**: 密钥与代理环境变量模板（部署至 `$XDG_CONFIG_HOME/voice-suite/env`，权限 `0600`）
-*   **Proposed Changes**: 提供 `GEMINI_API_KEY`、`DASHSCOPE_API_KEY`、`GROQ_API_KEY` 与 `HTTPS_PROXY`（注明 STT 支持 `http://`/`https://`/`socks5://`，TTS `edge-tts` 仅支持 `http://`/`https://`）占位项及中文注释。
+*   **Proposed Changes**: 提供 `GEMINI_API_KEY`、`DASHSCOPE_API_KEY`（供 `qwen3-asr-flash` 与 `qwen3-tts-flash` 共用）、`GROQ_API_KEY` 与 `HTTPS_PROXY`（注明 STT 与 `qwen_tts` 支持 `http://`/`https://`/`socks5://`，TTS `edge-tts` 仅支持 `http://`/`https://`）占位项及中文注释。
 
 #### 3. `examples/config.example.yaml` (Create)
 
@@ -346,7 +347,7 @@ flowchart LR
     *   `network`: `proxy: ""`、`connect_timeout_s: 3.0`、`read_timeout_s: 8.0`
     *   `stt`: `backend: "gemini"`、`fallback_to_local: true`、`max_duration_s: 60.0`、`vocab: []`；`gemini: {base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash"}`、`qwen_asr: {base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-asr-flash"}`、`groq_llm: {base_url: "https://api.groq.com/openai/v1", whisper_model: "whisper-large-v3-turbo", llm_model: "llama-3.3-70b-versatile"}`
     *   `audio`: `input_target: ""`（PipeWire 节点名，留空使用默认源）、`sample_rate: 16000`、`min_duration_s: 0.25`、`tail_trim_ms: 40`、`target_rms_dbfs: -18.0`、`max_gain_db: 24.0`、`peak_limit_dbfs: -1.0`
-    *   `tts`: `engine: "edge"`、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_engine: "rapidocr"`、`ocr_lang: "chi_sim+eng"`。
+    *   `tts`: `engine: "edge"`（可选 `edge | qwen_tts | local`）、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`qwen_tts: {base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", model: "qwen3-tts-flash", voice: "Cherry", language_type: "Auto", timeout_s: 10.0, circuit_breaker_s: 60.0}`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_engine: "rapidocr"`、`ocr_lang: "chi_sim+eng"`。
 
 #### 4. `src/voice_suite/__init__.py` (Create)
 
@@ -356,7 +357,7 @@ flowchart LR
 #### 5. `src/voice_suite/config.py` (Create)
 
 *   **Type / Scope**: 共享配置与 XDG 路径解析模块
-*   **Proposed Changes**: 定义 `AppConfig`、`NetworkConfig`、`STTConfig`、`AudioConfig`、`TTSConfig`、`XDGPaths` dataclass 与 `resolve_xdg_paths() -> XDGPaths`、`load_config(path: Path | None = None) -> AppConfig`（文件缺失或部分字段缺失时回退默认值）、`load_env_file(path: Path) -> None`（忽略空行与 `#` 注释，剥离可选 `export ` 与首尾引号，使用 `os.environ.setdefault` 不覆盖进程已有环境变量）、`resolve_proxy(config: AppConfig, allow_socks: bool = True) -> str | None`（按 `network.proxy` > `HTTPS_PROXY` > `ALL_PROXY` 解析；当 `allow_socks=False` 且协议为 `socks5://`/`socks5h://` 时记录告警并返回 `None`）。
+*   **Proposed Changes**: 定义 `AppConfig`、`NetworkConfig`、`STTConfig`、`AudioConfig`、`QwenTTSConfig`、`TTSConfig`、`XDGPaths` dataclass 与 `resolve_xdg_paths() -> XDGPaths`、`load_config(path: Path | None = None) -> AppConfig`（文件缺失或部分字段缺失时回退默认值）、`load_env_file(path: Path) -> None`（忽略空行与 `#` 注释，剥离可选 `export ` 与首尾引号，使用 `os.environ.setdefault` 不覆盖进程已有环境变量）、`resolve_proxy(config: AppConfig, allow_socks: bool = True) -> str | None`（按 `network.proxy` > `HTTPS_PROXY` > `ALL_PROXY` 解析；当 `allow_socks=False` 且协议为 `socks5://`/`socks5h://` 时记录告警并返回 `None`）。
 
 #### 6. `src/voice_suite/models.py` (Create)
 
@@ -439,13 +440,14 @@ flowchart LR
 *   **Type / Scope**: 异步原生采样率 TTS 合成引擎模块
 *   **Proposed Changes**:
     *   定义异步 `TTSEngine` 协议（`sample_rate: int`、`async def synthesize(self, text: str, speed: float) -> bytes`）。
-    *   实现 `EdgeTTSEngine`（`sample_rate = 24000`）：`proxy=resolve_proxy(cfg, allow_socks=False)`（仅透传 `http://`/`https://`，SOCKS5 自动跳过并告警），`rate = f"{round((speed - 1.0) * 100):+d}%"`，`miniaudio.decode` 放 `asyncio.to_thread` 转码为 24 kHz mono `int16`；`NoAudioReceived` 返回 `b""` 不触发熔断；`2.5s` 超时或网络异常触发 `60s` 熔断并抛出 `TTSError` 交由守护进程对该句立即本地重试。
+    *   实现 `EdgeTTSEngine`（`sample_rate = 24000`）：`proxy=resolve_proxy(cfg, allow_socks=False)`（仅透传 `http://`/`https://`，SOCKS5 自动跳过并告警），`rate = f"{round((speed - 1.0) * 100):+d}%"`，`miniaudio.decode` 放 `asyncio.to_thread` 转码为 24 kHz mono `int16`；`NoAudioReceived` 返回 `b""` 不触发熔断；超时或网络异常触发 `60s` 熔断并抛出 `TTSError` 交由守护进程对该句立即本地重试。
+    *   实现 `QwenTTSEngine`（`sample_rate = 24000`）：使用 `httpx.AsyncClient`（`proxy=resolve_proxy(cfg, allow_socks=True)`）与 `DASHSCOPE_API_KEY`，以 `X-DashScope-SSE: enable` 请求阿里云百炼 `qwen3-tts-flash`，透传 `parameters.speech_rate`（限幅 `0.5`–`2.0`），剥离首块 RIFF/WAVE 头返回 24 kHz mono `int16` PCM；超时或 API 异常触发熔断并抛出 `TTSError`。
     *   实现 `LocalSherpaTTSEngine`（`sample_rate = 16000`）：加载 `OfflineTtsMatchaModelConfig`（`acoustic_model`、`vocoder`、`tokens`、`lexicon`、`data_dir`，配合 `rule_fsts`，不传已废弃的 `dict_dir`），通过 `asyncio.to_thread` 合成，经 `np.clip(samples, -1.0, 1.0) * 32767` 输出 16 kHz `int16` PCM（不做 `np.interp` 重采样）。
 
 #### 20. `src/voice_suite/tts/daemon.py` (Create)
 
 *   **Type / Scope**: 纯 `asyncio` TTS 用户级守护进程（`voice-tts-daemon`）
-*   **Proposed Changes**: 启动时清理残留 `$XDG_RUNTIME_DIR/voice-tts.sock` 并以 `umask 0o077` 监听；处理 JSON-Lines 请求（`speak`、`speak_text`、`next`、`cycle_speed`），返回含 `ok`/`status`/`speed`/`error` 的响应；维护 `(sentences, current_idx, is_speaking, session_id)` 与内存 `SelectionState`；以纯 `asyncio` 播放任务（1 句前瞻预合成）向 `pw-cat --playback --raw --format s16 --rate <engine.sample_rate> --channels 1 -` 写入 PCM；云端引擎抛 `TTSError` 时立即以 `LocalSherpaTTSEngine` 重试当前句；收到抢占指令立即取消任务并 `terminate()`/`kill()` `pw-cat`；`cycle_speed` 原子更新 `$XDG_STATE_HOME/voice-suite/state.json` 并异步触发 `notify-send`；不向日志输出用户文本。
+*   **Proposed Changes**: 启动时加载 `$XDG_CONFIG_HOME/voice-suite/env` 与 `config.yaml`，清理残留 `$XDG_RUNTIME_DIR/voice-tts.sock` 并以 `umask 0o077` 监听；处理 JSON-Lines 请求（`speak`、`speak_text`、`next`、`cycle_speed`），返回含 `ok`/`status`/`speed`/`error` 的响应；维护 `(sentences, current_idx, is_speaking, session_id)` 与内存 `SelectionState`；按 `tts.engine` 路由至 `EdgeTTSEngine`、`QwenTTSEngine` 或 `LocalSherpaTTSEngine`，以纯 `asyncio` 播放任务（1 句前瞻预合成）向 `pw-cat --playback --raw --format s16 --rate <engine.sample_rate> --channels 1 -` 写入 PCM；云端引擎抛 `TTSError` 时向 `stderr` 记录降级告警并立即以 `LocalSherpaTTSEngine` 重试当前句；收到抢占指令立即取消任务并 `terminate()`/`kill()` `pw-cat`；`cycle_speed` 原子更新 `$XDG_STATE_HOME/voice-suite/state.json` 并异步触发 `notify-send`；不向日志输出用户文本。
 
 #### 21. `src/voice_suite/cli.py` (Create)
 
@@ -520,7 +522,7 @@ flowchart LR
 #### 35. `tests/test_tts_daemon.py` (Create)
 
 *   **Type / Scope**: 单元测试（纯 `asyncio` TTS 守护进程与引擎熔断降级）
-*   **Proposed Changes**: Mock `edge-tts`、`sherpa-onnx`、`pw-cat` 与 `notify-send`，验证 UDS JSON-Lines 状态表、`pw-cat` 传入 `--raw` 与引擎原生采样率（`24000`/`16000`）、抢占时取消任务并调用 `pw-cat.terminate()`（验证调用顺序与状态转换，不依赖易抖动的墙钟计时）、`next` 在空闲/末句边界、`speak_text` 抢占、`cycle_speed` 5 档回绕重载当前句与 `state.json` 原子持久化、`secret_guard` 跳过 `EdgeTTSEngine`、`NoAudioReceived` 不触发熔断，以及 `edge-tts` 超时触发 `60s` 熔断并立即本地重试当前句。
+*   **Proposed Changes**: Mock `edge-tts`、`qwen_tts`、`sherpa-onnx`、`pw-cat` 与 `notify-send`，验证 UDS JSON-Lines 状态表、`pw-cat` 传入 `--raw` 与引擎原生采样率（`24000`/`16000`）、抢占时取消任务并调用 `pw-cat.terminate()`（验证调用顺序与状态转换，不依赖易抖动的墙钟计时）、`next` 在空闲/末句边界、`speak_text` 抢占、`cycle_speed` 5 档回绕重载当前句与 `state.json` 原子持久化、`secret_guard` 跳过云端引擎、`NoAudioReceived` 不触发熔断、`QwenTTSEngine` URL 解析/WAV 头剥离/缺 Key 熔断/路由降级告警，以及 `edge-tts` 超时触发 `60s` 熔断并立即本地重试当前句。
 
 #### 36. `tests/test_cli.py` & `tests/test_models.py` (Create)
 

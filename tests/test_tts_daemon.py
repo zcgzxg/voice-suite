@@ -9,10 +9,16 @@ from pathlib import Path
 from edge_tts.exceptions import NoAudioReceived
 import pytest
 
-from voice_suite.config import AppConfig, TTSConfig, XDGPaths
+from voice_suite.config import AppConfig, QwenTTSConfig, TTSConfig, XDGPaths
 from voice_suite.tts import daemon as daemon_mod
 from voice_suite.tts import engines as engines_mod
-from voice_suite.tts.engines import EdgeTTSEngine, TTSError
+from voice_suite.tts.engines import (
+    EdgeTTSEngine,
+    QwenTTSEngine,
+    TTSError,
+    _resolve_qwen_tts_url,
+    _strip_wav_header,
+)
 
 
 class _FakeStdin:
@@ -230,3 +236,68 @@ async def test_edge_no_audio_received_does_not_trip_circuit(monkeypatch) -> None
     out = await edge.synthesize("...", 1.25)
     assert out == b""
     assert edge.is_circuit_open() is False
+
+
+def test_qwen_tts_helpers() -> None:
+    assert (
+        _resolve_qwen_tts_url("https://ws.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+        == "https://ws.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    )
+    assert (
+        _resolve_qwen_tts_url(
+            "https://ws.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+        )
+        == "https://ws.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    )
+
+    pcm = b"\x01\x02\x03\x04"
+    wav = b"RIFF" + (36 + len(pcm)).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little")
+    wav += b"\x00" * 16 + b"data" + len(pcm).to_bytes(4, "little") + pcm
+    assert _strip_wav_header(wav) == pcm
+    assert _strip_wav_header(pcm) == pcm
+
+
+async def test_daemon_uses_qwen_tts_and_falls_back_on_error(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    spawned_pw: list[_FakePwCat] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        proc = _FakePwCat(cmd, hold_event=None)
+        if cmd[0] == "pw-cat":
+            spawned_pw.append(proc)
+        return proc
+
+    monkeypatch.setattr(daemon_mod.asyncio, "create_subprocess_exec", fake_exec)
+
+    cfg = AppConfig(tts=TTSConfig(engine="qwen_tts", fallback_to_local=True))
+    edge = _MockEngine(24000)
+    qwen = _MockEngine(24000)
+    local = _MockEngine(16000)
+    d = daemon_mod.VoiceTTSDaemon(
+        cfg, _make_paths(tmp_path), edge_engine=edge, qwen_engine=qwen, local_engine=local
+    )
+
+    await d.handle_command({"cmd": "speak_text", "text": "你好世界。"})
+    await asyncio.sleep(0.03)
+    assert len(qwen.calls) == 1
+    assert len(edge.calls) == 0
+    assert len(local.calls) == 0
+    assert "24000" in spawned_pw[0].cmd
+
+    # On QwenTTSEngine error, daemon logs warning and falls back to local
+    qwen.fail_once = True
+    await d.handle_command({"cmd": "speak_text", "text": "测试降级。"})
+    await asyncio.sleep(0.03)
+    assert len(local.calls) == 1
+    assert "16000" in spawned_pw[-1].cmd
+    assert "falling back to local" in capsys.readouterr().err
+
+
+async def test_qwen_tts_missing_key_trips_circuit(monkeypatch) -> None:
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    cfg = AppConfig(tts=TTSConfig(engine="qwen_tts", qwen_tts=QwenTTSConfig(timeout_s=1.0)))
+    qwen = QwenTTSEngine(cfg)
+    with pytest.raises(TTSError, match="DASHSCOPE_API_KEY"):
+        await qwen.synthesize("测试", 1.25)
+    assert qwen.is_circuit_open() is True

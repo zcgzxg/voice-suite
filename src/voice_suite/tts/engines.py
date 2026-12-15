@@ -1,14 +1,19 @@
-"""Async native-sample-rate TTS engines (EdgeTTSEngine 24kHz, LocalSherpaTTSEngine 16kHz)."""
+"""Async native-sample-rate TTS engines (Edge 24kHz, Qwen3-TTS 24kHz, Local Sherpa 16kHz)."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+import os
 from pathlib import Path
+import struct
 import time
 from typing import Protocol
 
 import edge_tts
 from edge_tts.exceptions import NoAudioReceived
+import httpx
 import miniaudio
 import numpy as np
 
@@ -16,6 +21,33 @@ from voice_suite.config import AppConfig, resolve_proxy, resolve_xdg_paths
 
 MATCHA_DIRNAME = "matcha-icefall-zh-en"
 VOCODER_FILENAME = "vocos-16khz-univ.onnx"
+QWEN_TTS_GENERATION_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
+
+
+def _strip_wav_header(data: bytes) -> bytes:
+    """Strip a RIFF/WAVE header if present and return raw PCM payload."""
+    if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return data
+    offset = 12
+    while offset + 8 <= len(data):
+        chunk_id = data[offset : offset + 4]
+        chunk_size = struct.unpack("<I", data[offset + 4 : offset + 8])[0]
+        offset += 8
+        if chunk_id == b"data":
+            return data[offset:]
+        offset += chunk_size + (chunk_size & 1)
+    return data[44:] if len(data) > 44 else b""
+
+
+def _resolve_qwen_tts_url(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    if not url:
+        return f"https://dashscope.aliyuncs.com{QWEN_TTS_GENERATION_PATH}"
+    if "/compatible-mode" in url:
+        url = url.split("/compatible-mode", 1)[0].rstrip("/")
+    if url.endswith("/generation"):
+        return url
+    return f"{url}{QWEN_TTS_GENERATION_PATH}"
 
 
 class TTSError(Exception):
@@ -109,6 +141,126 @@ class EdgeTTSEngine:
             raise TTSError(f"MP3 decode failed: {exc}") from exc
 
 
+class QwenTTSEngine:
+    """Cloud TTS via Alibaba DashScope Qwen3-TTS-Flash SSE at native 24 kHz mono s16le."""
+
+    def __init__(self, config: AppConfig, *, api_key: str | None = None) -> None:
+        self._config = config
+        self._api_key = api_key
+        self._circuit_open_until: float = 0.0
+
+    @property
+    def sample_rate(self) -> int:
+        return 24000
+
+    def is_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def trip_circuit(self) -> None:
+        self._circuit_open_until = (
+            time.monotonic() + self._config.tts.qwen_tts.circuit_breaker_s
+        )
+
+    def reset_circuit(self) -> None:
+        self._circuit_open_until = 0.0
+
+    def _resolve_api_key(self) -> str:
+        if self._api_key is not None:
+            return self._api_key.strip()
+        return os.environ.get("DASHSCOPE_API_KEY", "").strip()
+
+    async def _fetch_pcm(self, text: str, speed: float, proxy: str | None) -> bytes:
+        api_key = self._resolve_api_key()
+        if not api_key:
+            raise TTSError("DASHSCOPE_API_KEY is not configured")
+
+        qcfg = self._config.tts.qwen_tts
+        url = _resolve_qwen_tts_url(qcfg.base_url)
+        speech_rate = max(0.5, min(2.0, round(float(speed), 2)))
+
+        payload = {
+            "model": qcfg.model,
+            "input": {
+                "text": text,
+                "voice": qcfg.voice,
+                "language_type": qcfg.language_type,
+            },
+            "parameters": {
+                "speech_rate": speech_rate,
+            },
+        }
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-DashScope-SSE": "enable",
+        }
+        timeout = httpx.Timeout(
+            connect=self._config.network.connect_timeout_s,
+            read=qcfg.timeout_s,
+            write=qcfg.timeout_s,
+            pool=self._config.network.connect_timeout_s,
+        )
+
+        pcm_chunks: list[bytes] = []
+        first_chunk = True
+        async with httpx.AsyncClient(proxy=proxy, timeout=timeout) as client:
+            async with client.stream("POST", url, json=payload, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    body = (await resp.aread()).decode("utf-8", errors="replace").strip()
+                    raise TTSError(f"Qwen TTS HTTP {resp.status_code}: {body[:200]}")
+
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    raw_json = line[5:].strip()
+                    if not raw_json:
+                        continue
+                    try:
+                        event = json.loads(raw_json)
+                    except ValueError as exc:
+                        raise TTSError("Qwen TTS returned invalid SSE JSON") from exc
+
+                    if isinstance(event, dict) and event.get("code"):
+                        msg = event.get("message", "")
+                        raise TTSError(f"Qwen TTS API error {event.get('code')}: {msg}")
+
+                    output = event.get("output") if isinstance(event, dict) else None
+                    audio = output.get("audio") if isinstance(output, dict) else None
+                    data_b64 = audio.get("data") if isinstance(audio, dict) else None
+                    if not isinstance(data_b64, str) or not data_b64:
+                        continue
+
+                    chunk_bytes = base64.b64decode(data_b64)
+                    if first_chunk:
+                        chunk_bytes = _strip_wav_header(chunk_bytes)
+                        first_chunk = False
+                    if chunk_bytes:
+                        pcm_chunks.append(chunk_bytes)
+
+        return b"".join(pcm_chunks)
+
+    async def synthesize(self, text: str, speed: float) -> bytes:
+        if not text.strip():
+            return b""
+        if self.is_circuit_open():
+            raise TTSError("Qwen TTS circuit breaker is open")
+
+        proxy = resolve_proxy(self._config, allow_socks=True)
+        try:
+            return await asyncio.wait_for(
+                self._fetch_pcm(text, speed, proxy),
+                timeout=self._config.tts.qwen_tts.timeout_s,
+            )
+        except asyncio.CancelledError:
+            raise
+        except TTSError:
+            self.trip_circuit()
+            raise
+        except Exception as exc:
+            self.trip_circuit()
+            raise TTSError(f"Qwen TTS failed: {type(exc).__name__}: {exc}") from exc
+
+
 class LocalSherpaTTSEngine:
     """Offline sherpa-onnx Matcha-zh-en TTS at native 16 kHz mono s16le (no resampling)."""
 
@@ -190,6 +342,3 @@ class LocalSherpaTTSEngine:
             raise
         except Exception as exc:
             raise TTSError(f"Local Matcha TTS failed: {exc}") from exc
-
-
-import os  # noqa: E402

@@ -51,6 +51,33 @@ tts:
     assert cfg.stt.gemini.model == "gemini-2.5-flash"
     assert cfg.tts.code_block_mode == "read"
     assert cfg.tts.edge_voice == "zh-CN-XiaoxiaoNeural"
+    assert cfg.tts.qwen_tts.model == "qwen3-tts-flash"
+    assert cfg.tts.qwen_tts.voice == "Cherry"
+
+
+def test_load_config_qwen_tts_overrides(tmp_path: Path) -> None:
+    p = tmp_path / "config.yaml"
+    p.write_text(
+        """
+tts:
+  engine: "qwen_tts"
+  qwen_tts:
+    base_url: "https://ws.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    model: "qwen3-tts-flash"
+    voice: "Serena"
+    language_type: "Chinese"
+    timeout_s: 12.0
+    circuit_breaker_s: 30.0
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(p)
+    assert cfg.tts.engine == "qwen_tts"
+    assert cfg.tts.qwen_tts.base_url.startswith("https://ws.cn-beijing.maas.aliyuncs.com/")
+    assert cfg.tts.qwen_tts.voice == "Serena"
+    assert cfg.tts.qwen_tts.language_type == "Chinese"
+    assert cfg.tts.qwen_tts.timeout_s == 12.0
+    assert cfg.tts.qwen_tts.circuit_breaker_s == 30.0
 
 
 def test_resolve_xdg_paths_overrides(monkeypatch, tmp_path: Path) -> None:

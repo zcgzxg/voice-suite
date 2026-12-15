@@ -37,12 +37,20 @@ audio:
   peak_limit_dbfs: -1.0
 
 tts:
-  # 可选值: edge | local
+  # 可选值: edge | qwen_tts | local
   engine: "edge"
   fallback_to_local: true
   edge_voice: "zh-CN-XiaoxiaoNeural"
   edge_timeout_s: 2.5
   edge_circuit_breaker_s: 60.0
+  qwen_tts:
+    # 若使用阿里云百炼工作空间 API Key (sk-ws-...)，请将域名替换为工作空间地址
+    base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    model: "qwen3-tts-flash"
+    voice: "Cherry"
+    language_type: "Auto"
+    timeout_s: 10.0
+    circuit_breaker_s: 60.0
   default_speed: 1.25
   speed_presets:
     - 1.0

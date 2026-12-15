@@ -5,7 +5,7 @@
 ## 核心能力
 
 - **基于 `fcitx5-vinput` 的开发语境语音输入（STT Provider）**：复用 `fcitx5-vinput` 负责系统级热键、录音采集与 Fcitx5 原生上屏；`voice-suite` 提供自定义批处理 Provider（`stream: false`），内置 80 Hz 高通滤波、自适应尾音裁剪与信噪比感知动态增益（AGC），支持阿里云百炼 `qwen3-asr-flash`（推荐中英混合开发场景）、Gemini（`gemini-2.5-flash` / `gemini-3.5-flash`）、Groq（`whisper-large-v3-turbo` + `llama-3.3-70b-versatile`）以及本地 `sherpa-onnx` SenseVoiceSmall 自动离线兜底，并提供 `voice-benchmark-stt` 多后端实测对比工具。
-- **纯 `asyncio` 跨窗口连续朗读（TTS）**：独立用户级守护进程 `voice-tts-daemon` 与控制客户端 `voice-tts-ctl`，支持 Wayland Primary Selection / 剪贴板只读分级取词（严禁模拟 `Ctrl+C`）与 `spectacle + RapidOCR`（本地 PaddleOCR PP-OCRv4 ONNX，保留 `tesseract` 可选兜底）区域 OCR 朗读；内置敏感凭据守卫（命中密钥强制本地合成）、开发者文本结构保护分句、`edge-tts`（24 kHz）按句预合成 + 本地 `sherpa-onnx` Matcha-zh-en（16 kHz 原生采样率）熔断自动兜底，支持开始/停止、跳句与 5 档循环调速（`1.0x`–`2.0x`）。
+- **纯 `asyncio` 跨窗口连续朗读（TTS）**：独立用户级守护进程 `voice-tts-daemon` 与控制客户端 `voice-tts-ctl`，支持 Wayland Primary Selection / 剪贴板只读分级取词（严禁模拟 `Ctrl+C`）与 `spectacle + RapidOCR`（本地 PaddleOCR PP-OCRv4 ONNX，保留 `tesseract` 可选兜底）区域 OCR 朗读；内置敏感凭据守卫（命中密钥强制本地合成）、开发者文本结构保护分句、云端 24 kHz 引擎（阿里云百炼 `qwen3-tts-flash` SSE 流式或 `edge-tts`）按句预合成 + 本地 `sherpa-onnx` Matcha-zh-en（16 kHz 原生采样率）熔断自动兜底，支持开始/停止、跳句与 5 档循环调速（`1.0x`–`2.0x`）。
 
 ## 系统前置依赖
 
@@ -21,7 +21,7 @@
 # 1. 运行幂等安装脚本（创建 .venv、软链 CLI、生成 XDG 配置、部署 Provider、systemd 服务与 KDE 快捷键）
 ./scripts/install.sh
 
-# 2. 按需配置云端 STT API Key（权限 0600，仅 STT 读取，voice-tts.service 不加载）
+# 2. 按需配置云端 API Key（权限 0600，供 STT 与 `qwen_tts` 引擎按需读取）
 $EDITOR "${XDG_CONFIG_HOME:-$HOME/.config}/voice-suite/env"
 
 # 3. 预下载并校验离线兜底模型（SenseVoiceSmall + Matcha-zh-en + Vocos）
@@ -35,7 +35,7 @@ vinput provider use voice-suite
 
 - **防误触按键模式**：在 `~/.config/fcitx5/conf/vinput.conf` 顶层设置 `TriggerMode=Hold`（需先 `fcitx5-remote -e` 停止后再修改，避免退出覆写），按住右 `Alt` 说话、松开结束。
 - **避免双重增益**：在 `~/.config/vinput/config.json` 中设置 `"normalize_audio": false`，统一交由 `voice-suite` 内部的 80 Hz 高通滤波与 SNR 感知 AGC 处理。
-- **阿里云百炼工作空间 Key**：若使用百炼工作空间 API Key（`sk-ws-...`），请将 `config.yaml` 中的 `stt.qwen_asr.base_url` 设为控制台提供的该工作空间 OpenAI 兼容地址（`https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`）。
+- **阿里云百炼工作空间 Key**：若使用百炼工作空间 API Key（`sk-ws-...`），请将 `config.yaml` 中的 `stt.qwen_asr.base_url` 设为控制台提供的该工作空间 OpenAI 兼容地址（`https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`）；若 TTS 同时启用 `tts.engine: "qwen_tts"`（`qwen3-tts-flash`，默认音色 `Cherry`，可在 `tts.qwen_tts.voice` 切换如 `Serena`、`Ethan`、`Maia` 等），请同步将 `tts.qwen_tts.base_url` 替换为同一工作空间域名（`/api/v1/services/aigc/multimodal-generation/generation`）并重启 `voice-tts.service`。
 - **多 Provider 切换**：可在 `~/.config/vinput/config.json` 的 `asr.providers` 中注册多个条目，并通过 `env: {"VINPUT_ASR_BACKEND": "gemini"}` 等环境变量覆盖后端，再使用 `vinput provider use <id>` 随时切换。
 
 ## 默认快捷键（TTS）

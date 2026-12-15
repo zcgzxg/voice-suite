@@ -89,12 +89,25 @@ class AudioConfig:
 
 
 @dataclass
+class QwenTTSConfig:
+    base_url: str = (
+        "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    )
+    model: str = "qwen3-tts-flash"
+    voice: str = "Cherry"
+    language_type: str = "Auto"
+    timeout_s: float = 10.0
+    circuit_breaker_s: float = 60.0
+
+
+@dataclass
 class TTSConfig:
     engine: str = "edge"
     fallback_to_local: bool = True
     edge_voice: str = "zh-CN-XiaoxiaoNeural"
     edge_timeout_s: float = 2.5
     edge_circuit_breaker_s: float = 60.0
+    qwen_tts: QwenTTSConfig = field(default_factory=QwenTTSConfig)
     default_speed: float = 1.25
     speed_presets: list[float] = field(default_factory=lambda: [1.0, 1.25, 1.5, 1.75, 2.0])
     max_text_bytes: int = 102400
@@ -191,6 +204,7 @@ def load_config(path: Path | None = None) -> AppConfig:
 
     tts_d = _as_dict(data.get("tts"))
     tts_defaults = TTSConfig()
+    qwen_tts_d = _as_dict(tts_d.get("qwen_tts"))
     presets_raw = tts_d.get("speed_presets", tts_defaults.speed_presets)
     speed_presets = (
         [float(x) for x in presets_raw]
@@ -204,6 +218,16 @@ def load_config(path: Path | None = None) -> AppConfig:
         edge_timeout_s=float(tts_d.get("edge_timeout_s", tts_defaults.edge_timeout_s)),
         edge_circuit_breaker_s=float(
             tts_d.get("edge_circuit_breaker_s", tts_defaults.edge_circuit_breaker_s)
+        ),
+        qwen_tts=QwenTTSConfig(
+            base_url=str(qwen_tts_d.get("base_url", tts_defaults.qwen_tts.base_url)),
+            model=str(qwen_tts_d.get("model", tts_defaults.qwen_tts.model)),
+            voice=str(qwen_tts_d.get("voice", tts_defaults.qwen_tts.voice)),
+            language_type=str(qwen_tts_d.get("language_type", tts_defaults.qwen_tts.language_type)),
+            timeout_s=float(qwen_tts_d.get("timeout_s", tts_defaults.qwen_tts.timeout_s)),
+            circuit_breaker_s=float(
+                qwen_tts_d.get("circuit_breaker_s", tts_defaults.qwen_tts.circuit_breaker_s)
+            ),
         ),
         default_speed=float(tts_d.get("default_speed", tts_defaults.default_speed)),
         speed_presets=speed_presets,

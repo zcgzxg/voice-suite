@@ -10,10 +10,16 @@ import signal
 import sys
 from typing import Any, Awaitable, Callable
 
-from voice_suite.config import AppConfig, XDGPaths, load_config, resolve_xdg_paths
+from voice_suite.config import AppConfig, XDGPaths, load_config, load_env_file, resolve_xdg_paths
 from voice_suite.tts.capture import SelectionState, capture_selection
 from voice_suite.tts.cleaner import clean_and_split, contains_secret
-from voice_suite.tts.engines import EdgeTTSEngine, LocalSherpaTTSEngine, TTSEngine, TTSError
+from voice_suite.tts.engines import (
+    EdgeTTSEngine,
+    LocalSherpaTTSEngine,
+    QwenTTSEngine,
+    TTSEngine,
+    TTSError,
+)
 
 
 class VoiceTTSDaemon:
@@ -25,12 +31,14 @@ class VoiceTTSDaemon:
         paths: XDGPaths,
         *,
         edge_engine: TTSEngine | None = None,
+        qwen_engine: TTSEngine | None = None,
         local_engine: TTSEngine | None = None,
         capture_fn: Callable[[SelectionState, int], Awaitable[str]] = capture_selection,
     ) -> None:
         self.config = config
         self.paths = paths
         self.edge_engine: TTSEngine = edge_engine or EdgeTTSEngine(config)
+        self.qwen_engine: TTSEngine = qwen_engine or QwenTTSEngine(config)
         self.local_engine: TTSEngine = local_engine or LocalSherpaTTSEngine(
             config, models_dir=paths.models_dir
         )
@@ -127,19 +135,31 @@ class VoiceTTSDaemon:
                 except (asyncio.CancelledError, Exception):
                     pass
 
-    async def _synthesize_sentence(self, text: str, speed: float, force_local: bool) -> tuple[bytes, int]:
-        """Synthesize a sentence, retrying immediately with local engine on EdgeTTSEngine error."""
-        use_local = force_local or self.config.tts.engine == "local"
-        if not use_local and isinstance(self.edge_engine, EdgeTTSEngine) and self.edge_engine.is_circuit_open():
-            use_local = True
+    def _select_cloud_engine(self) -> TTSEngine | None:
+        engine_name = self.config.tts.engine.strip().lower()
+        if engine_name == "local":
+            return None
+        if engine_name == "qwen_tts":
+            return self.qwen_engine
+        return self.edge_engine
 
-        if not use_local:
-            try:
-                pcm = await self.edge_engine.synthesize(text, speed)
-                return pcm, self.edge_engine.sample_rate
-            except TTSError:
-                if not self.config.tts.fallback_to_local:
-                    raise
+    async def _synthesize_sentence(self, text: str, speed: float, force_local: bool) -> tuple[bytes, int]:
+        """Synthesize a sentence, retrying immediately with local engine on cloud TTS error."""
+        cloud_engine = None if force_local else self._select_cloud_engine()
+        if cloud_engine is not None:
+            is_open = getattr(cloud_engine, "is_circuit_open", None)
+            if not (callable(is_open) and is_open()):
+                try:
+                    pcm = await cloud_engine.synthesize(text, speed)
+                    return pcm, cloud_engine.sample_rate
+                except TTSError as exc:
+                    if not self.config.tts.fallback_to_local:
+                        raise
+                    print(
+                        f"[voice-suite] TTS engine '{self.config.tts.engine}' failed ({exc}); "
+                        "falling back to local.",
+                        file=sys.stderr,
+                    )
 
         pcm = await self.local_engine.synthesize(text, speed)
         return pcm, self.local_engine.sample_rate
@@ -378,6 +398,7 @@ class VoiceTTSDaemon:
 
 async def _serve_forever() -> None:
     paths = resolve_xdg_paths()
+    load_env_file(paths.env_file)
     config = load_config(paths.config_file)
     daemon = VoiceTTSDaemon(config, paths)
     await daemon.start()
