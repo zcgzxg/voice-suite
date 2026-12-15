@@ -106,24 +106,64 @@ async def test_qwen_asr_payload_and_response(monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         import json
 
+        seen["url"] = str(request.url)
         seen["auth"] = request.headers.get("authorization")
+        seen["sse"] = request.headers.get("x-dashscope-sse")
         seen["body"] = json.loads(request.content.decode("utf-8"))
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": "提交 PR 到 main"}}]},
+            json={"output": {"text": "提交 PR 到 阿里云"}},
         )
 
     _patch_async_client(monkeypatch, handler)
     _, wav_bytes = _make_wav()
-    backend = QwenASRBackend(AppConfig(), api_key="dash-key")
-    res = await backend.transcribe(wav_bytes, ["PR"])
-    assert res.text == "提交 PR 到 main"
+    backend = QwenASRBackend(
+        AppConfig(),
+        api_key="dash-key",
+        base_url="https://ws.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    )
+    res = await backend.transcribe(wav_bytes, ["PR", " 阿里云 ", "PR", ""])
+    assert res.text == "提交 PR 到 阿里云"
+    assert (
+        seen["url"]
+        == "https://ws.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+    )
     assert seen["auth"] == "Bearer dash-key"
+    assert seen["sse"] == "disable"
     body = seen["body"]
     assert isinstance(body, dict)
-    user_content = body["messages"][1]["content"]
+    assert body["model"] == "qwen-audio-3.1-asr-flash"
+    messages = body["input"]["messages"]
+    assert messages[0]["content"][0]["type"] == "input_text"
+    user_content = messages[1]["content"]
     assert user_content[0]["type"] == "input_audio"
     assert user_content[0]["input_audio"]["data"].startswith("data:audio/wav;base64,")
+    assert body["parameters"]["format"] == "wav"
+    assert body["parameters"]["sample_rate"] == "16000"
+    assert body["parameters"]["language_hints"] == ["zh", "en"]
+    assert body["parameters"]["vocabulary"] == {"PR": 4, "阿里云": 4}
+
+
+async def test_qwen_asr_retries_transient_error_and_reports_exc_type(monkeypatch) -> None:
+    attempts = {"count": 0}
+    mode = {"fail_all": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts["count"] += 1
+        if mode["fail_all"] or attempts["count"] == 1:
+            raise httpx.ConnectTimeout("", request=request)
+        return httpx.Response(200, json={"text": "重试成功"})
+
+    _patch_async_client(monkeypatch, handler)
+    _, wav_bytes = _make_wav()
+    backend = QwenASRBackend(AppConfig(), api_key="dash-key")
+    res = await backend.transcribe(wav_bytes, [])
+    assert res.text == "重试成功"
+    assert attempts["count"] == 2
+
+    mode["fail_all"] = True
+    with pytest.raises(STTError, match="ConnectTimeout"):
+        await backend.transcribe(wav_bytes, [])
 
 
 async def test_groq_stage1_empty_short_circuits(monkeypatch) -> None:

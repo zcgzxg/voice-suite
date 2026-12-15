@@ -17,11 +17,17 @@ import httpx
 import miniaudio
 import numpy as np
 
-from voice_suite.config import AppConfig, resolve_proxy, resolve_xdg_paths
+from voice_suite.config import (
+    DASHSCOPE_GENERATION_PATH,
+    AppConfig,
+    resolve_dashscope_generation_url,
+    resolve_proxy,
+    resolve_xdg_paths,
+)
 
 MATCHA_DIRNAME = "matcha-icefall-zh-en"
 VOCODER_FILENAME = "vocos-16khz-univ.onnx"
-QWEN_TTS_GENERATION_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
+QWEN_TTS_GENERATION_PATH = DASHSCOPE_GENERATION_PATH
 
 
 def _strip_wav_header(data: bytes) -> bytes:
@@ -48,14 +54,7 @@ def _is_qwen_invalid_text_error(code: int | str, detail: str) -> bool:
 
 
 def _resolve_qwen_tts_url(base_url: str) -> str:
-    url = base_url.strip().rstrip("/")
-    if not url:
-        return f"https://dashscope.aliyuncs.com{QWEN_TTS_GENERATION_PATH}"
-    if "/compatible-mode" in url:
-        url = url.split("/compatible-mode", 1)[0].rstrip("/")
-    if url.endswith("/generation"):
-        return url
-    return f"{url}{QWEN_TTS_GENERATION_PATH}"
+    return resolve_dashscope_generation_url(base_url)
 
 
 class TTSError(Exception):

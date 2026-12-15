@@ -53,10 +53,13 @@ class GeminiSTTConfig:
     model: str = "gemini-2.5-flash"
 
 
+DASHSCOPE_GENERATION_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
+
+
 @dataclass
 class QwenASRConfig:
-    base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    model: str = "qwen3-asr-flash"
+    base_url: str = f"https://dashscope.aliyuncs.com{DASHSCOPE_GENERATION_PATH}"
+    model: str = "qwen-audio-3.1-asr-flash"
 
 
 @dataclass
@@ -90,9 +93,7 @@ class AudioConfig:
 
 @dataclass
 class QwenTTSConfig:
-    base_url: str = (
-        "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
-    )
+    base_url: str = f"https://dashscope.aliyuncs.com{DASHSCOPE_GENERATION_PATH}"
     model: str = "qwen3-tts-flash"
     voice: str = "Cherry"
     language_type: str = "Auto"
@@ -293,3 +294,15 @@ def resolve_proxy(config: AppConfig, allow_socks: bool = True) -> str | None:
         return None
 
     return proxy
+
+
+def resolve_dashscope_generation_url(base_url: str) -> str:
+    """Normalize a DashScope/Bailian base URL to the native multimodal-generation endpoint."""
+    url = base_url.strip().rstrip("/")
+    if not url:
+        return f"https://dashscope.aliyuncs.com{DASHSCOPE_GENERATION_PATH}"
+    if "/compatible-mode" in url:
+        url = url.split("/compatible-mode", 1)[0].rstrip("/")
+    if url.endswith("/generation"):
+        return url
+    return f"{url}{DASHSCOPE_GENERATION_PATH}"

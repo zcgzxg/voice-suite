@@ -32,7 +32,7 @@
 ## Goals
 
 *   **复用 Fcitx5 原生上屏链路**：通过 `fcitx5-vinput` 自定义批处理 Provider 接口接入 STT，无需 `evdev`、`input` 组、`ydotoold` 或剪贴板粘贴即可在支持 Fcitx5 Wayland IM 的应用中直接上屏。
-*   **中英混合 STT 与多后端实测对比**：支持在 Gemini 2.5 Flash、阿里云百炼 `qwen3-asr-flash`、Groq（`whisper-large-v3-turbo` + LLM 纠错）及本地 `sherpa-onnx` SenseVoiceSmall 四个后端间通过配置切换，支持个人开发词表（`vocab`），并提供命令行实测对比工具。
+*   **中英混合 STT 与多后端实测对比**：支持在 Gemini 2.5 Flash、阿里云百炼 `qwen-audio-3.1-asr-flash`、Groq（`whisper-large-v3-turbo` + LLM 纠错）及本地 `sherpa-onnx` SenseVoiceSmall 四个后端间通过配置切换，支持个人开发词表（`vocab`），并提供命令行实测对比工具。
 *   **轻声说话音频前处理**：对原始 PCM 执行高通滤波、自适应尾音裁剪与信噪比感知动态增益归一化，避免截断轻声辅音，并过滤 `< 0.25s` 的无效短音频。
 *   **只读分级取词与跨窗口连续朗读**：在任意窗口通过 Wayland Primary Selection、普通剪贴板或屏幕框选 OCR 获取文本，严禁模拟 `Ctrl+C`；支持云端 24 kHz 引擎（`edge-tts` 或阿里云百炼 `qwen3-tts-flash`）按句预合成连续朗读，控制指令（开始/停止、跳句、循环调速）抢占响应目标 `< 50 ms`。
 *   **离线自动兜底与隐私保护**：云端 STT 超时或异常时自动降级本地 SenseVoiceSmall；云端 TTS 超时触发熔断并立即改用本地 `sherpa-onnx` Matcha-zh-en 续播（不丢句）；待朗读文本命中敏感凭据模式时强制使用本地 TTS。
@@ -160,7 +160,7 @@ flowchart LR
 | 后端标识 | 接口与鉴权 | 关键参数与后处理 | 预期延迟目标（待实测） |
 | :--- | :--- | :--- | :--- |
 | `gemini` | `POST {base_url}/models/{model}:generateContent`<br>默认 `base_url`: `https://generativelanguage.googleapis.com/v1beta`<br>鉴权：`x-goog-api-key` 请求头 | `model: gemini-2.5-flash`（新 Key 需用 `gemini-3.5-flash-lite` / `gemini-3.5-flash`）；`system_instruction` 注入开发语境与 `vocab`；`contents` 传 `inline_data`（`audio/wav` Base64）；`temperature: 0.0`，`gemini-2.5*` 传 `thinkingBudget: 0`、`gemini-3*` 传 `thinkingLevel: "MINIMAL"`；剥离外层 Markdown 代码围栏；空 `candidates` 抛 `STTError` | 0.8–4.0 s |
-| `qwen_asr` | `POST {base_url}/chat/completions`<br>默认 `base_url`: `https://dashscope.aliyuncs.com/compatible-mode/v1`（工作空间 Key `sk-ws-...` 使用控制台给出的工作空间 `compatible-mode/v1` 地址）<br>鉴权：`Authorization: Bearer` | `model: qwen3-asr-flash`；`role: "system"` 传 `vocab` 热词上下文；`user` 的 `content` 传 `[{"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64,..."}}]` | 0.6–1.2 s |
+| `qwen_asr` | `POST {origin}/api/v1/services/aigc/multimodal-generation/generation`<br>默认 `base_url`: `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation`（兼容工作空间域名或旧 `/compatible-mode/v1` 并自动归一化）<br>鉴权：`Authorization: Bearer`，`X-DashScope-SSE: disable` | `model: qwen-audio-3.1-asr-flash`；`input.messages` 首条传 `input_text` 开发语境提示，末条传 `input_audio`（`data:audio/wav;base64,...`）；`parameters` 传 `format="wav"`、`sample_rate`、`language_hints=["zh","en"]` 与 `vocabulary`（`vocab` 词表权重 `4`）；瞬断（`ConnectTimeout`/`ConnectError`/`RemoteProtocolError`/`502-504`）自动重试 1 次并保留异常类名 | 0.8–1.8 s |
 | `groq_llm` | Stage 1：`POST {base_url}/audio/transcriptions`（`multipart/form-data`）<br>Stage 2：`POST {base_url}/chat/completions`<br>默认 `base_url`: `https://api.groq.com/openai/v1`<br>鉴权：`Authorization: Bearer` | Stage 1：`whisper-large-v3-turbo` + `prompt` 词表（若返回空串则直接返回 `""`，跳过 Stage 2）；Stage 2：`llama-3.3-70b-versatile`（`temperature: 0.0`）结合 `vocab` 纠错；**Stage 2 失败或超时时直接降级返回 Stage 1 文本**，仅 Stage 1 失败抛出 `STTError` | 0.8–1.8 s |
 | `local_sensevoice` | `sherpa_onnx.OfflineRecognizer.from_sense_voice`（`model.int8.onnx` + `tokens.txt`） | `language="auto"`, `use_itn=True`；云端异常或超时且 `fallback_to_local: true` 时自动接管 | 0.15–0.3 s（热态）/ 0.4–0.7 s（冷启） |
 
@@ -339,14 +339,14 @@ flowchart LR
 #### 2. `examples/env.example` (Create)
 
 *   **Type / Scope**: 密钥与代理环境变量模板（部署至 `$XDG_CONFIG_HOME/voice-suite/env`，权限 `0600`）
-*   **Proposed Changes**: 提供 `GEMINI_API_KEY`、`DASHSCOPE_API_KEY`（供 `qwen3-asr-flash` 与 `qwen3-tts-flash` 共用）、`GROQ_API_KEY` 与 `HTTPS_PROXY`（注明 STT 与 `qwen_tts` 支持 `http://`/`https://`/`socks5://`，TTS `edge-tts` 仅支持 `http://`/`https://`）占位项及中文注释。
+*   **Proposed Changes**: 提供 `GEMINI_API_KEY`、`DASHSCOPE_API_KEY`（供 `qwen-audio-3.1-asr-flash` 与 `qwen3-tts-flash` 共用）、`GROQ_API_KEY` 与 `HTTPS_PROXY`（注明 STT 与 `qwen_tts` 支持 `http://`/`https://`/`socks5://`，TTS `edge-tts` 仅支持 `http://`/`https://`）占位项及中文注释。
 
 #### 3. `examples/config.example.yaml` (Create)
 
 *   **Type / Scope**: 套件主配置模板（部署至 `$XDG_CONFIG_HOME/voice-suite/config.yaml`）
 *   **Proposed Changes**: 定义完整 YAML Schema 与默认值：
     *   `network`: `proxy: ""`、`connect_timeout_s: 3.0`、`read_timeout_s: 8.0`
-    *   `stt`: `backend: "gemini"`、`fallback_to_local: true`、`max_duration_s: 60.0`、`vocab: []`；`gemini: {base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash"}`、`qwen_asr: {base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-asr-flash"}`、`groq_llm: {base_url: "https://api.groq.com/openai/v1", whisper_model: "whisper-large-v3-turbo", llm_model: "llama-3.3-70b-versatile"}`
+    *   `stt`: `backend: "gemini"`、`fallback_to_local: true`、`max_duration_s: 60.0`、`vocab: []`；`gemini: {base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash"}`、`qwen_asr: {base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", model: "qwen-audio-3.1-asr-flash"}`、`groq_llm: {base_url: "https://api.groq.com/openai/v1", whisper_model: "whisper-large-v3-turbo", llm_model: "llama-3.3-70b-versatile"}`
     *   `audio`: `input_target: ""`（PipeWire 节点名，留空使用默认源）、`sample_rate: 16000`、`min_duration_s: 0.25`、`tail_trim_ms: 40`、`target_rms_dbfs: -18.0`、`max_gain_db: 24.0`、`peak_limit_dbfs: -1.0`
     *   `tts`: `engine: "edge"`（可选 `edge | qwen_tts | local`）、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`qwen_tts: {base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", model: "qwen3-tts-flash", voice: "Cherry", language_type: "Auto", timeout_s: 15.0, circuit_breaker_s: 15.0}`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_engine: "rapidocr"`、`ocr_lang: "chi_sim+eng"`。
 
@@ -394,8 +394,8 @@ flowchart LR
 
 #### 11. `src/voice_suite/stt/qwen_asr.py` (Create)
 
-*   **Type / Scope**: 阿里云百炼 `qwen3-asr-flash` STT 后端
-*   **Proposed Changes**: 使用 `httpx.AsyncClient` 与 `Authorization: Bearer <DASHSCOPE_API_KEY>` 请求 `POST {base_url}/chat/completions`，`role: "system"` 传入 `vocab` 热词上下文，`user` 传入 `content: [{"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64,..."}}]`，解析返回文本并将异常包装为 `STTError`。
+*   **Type / Scope**: 阿里云百炼 `qwen-audio-3.1-asr-flash` STT 后端
+*   **Proposed Changes**: 通过 `resolve_dashscope_generation_url` 自动归一化原生端点（`POST .../api/v1/services/aigc/multimodal-generation/generation`），`X-DashScope-SSE: disable`；`input.messages` 发送 `input_text` 开发语境提示与 `input_audio`（`data:audio/wav;base64,...`），`parameters` 传入 `format="wav"`、`sample_rate`、`language_hints=["zh", "en"]` 及 `vocabulary`（`vocab` 映射权重 `4`）；支持瞬断（`ConnectTimeout`/`ConnectError`/`RemoteProtocolError`/`502-504`）重试 1 次并将异常类名/HTTP 详情包装为 `STTError`。
 
 #### 12. `src/voice_suite/stt/groq_llm.py` (Create)
 
@@ -503,7 +503,7 @@ flowchart LR
 #### 31. `tests/test_stt_provider.py` (Create)
 
 *   **Type / Scope**: 单元测试（STT 多后端解析、兜底与 Provider 协议）
-*   **Proposed Changes**: Mock `httpx` 与本地 `sherpa-onnx`，验证 Gemini（`x-goog-api-key`、`thinkingBudget: 0`、围栏剥离）、Qwen3-ASR（`input_audio` 载荷）、Groq（Stage 1 空串短路、Stage 2 失败降级返回 Stage 1 文本）、云端异常降级本地 SenseVoice、`VINPUT_ASR_AUDIO_PATH` 与 `stdin` 双输入、`stdout` 换行剥离与退出码 `0`/`1`，以及 `entry.py` 缺失二进制时的错误退出。
+*   **Proposed Changes**: Mock `httpx` 与本地 `sherpa-onnx`，验证 Gemini（`x-goog-api-key`、`thinkingBudget: 0`、围栏剥离）、Qwen-Audio-ASR（原生端点归一化、`input_text`/`input_audio` 载荷、`vocabulary` 映射、`ConnectTimeout` 重试 1 次及异常类名上报）、Groq（Stage 1 空串短路、Stage 2 失败降级返回 Stage 1 文本）、云端异常降级本地 SenseVoice、`VINPUT_ASR_AUDIO_PATH` 与 `stdin` 双输入、`stdout` 换行剥离与退出码 `0`/`1`，以及 `entry.py` 缺失二进制时的错误退出。
 
 #### 32. `tests/test_benchmark.py` (Create)
 
