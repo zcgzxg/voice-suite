@@ -16,6 +16,7 @@ from voice_suite.tts.engines import (
     EdgeTTSEngine,
     QwenTTSEngine,
     TTSError,
+    _is_qwen_invalid_text_error,
     _resolve_qwen_tts_url,
     _strip_wav_header,
 )
@@ -300,4 +301,60 @@ async def test_qwen_tts_missing_key_trips_circuit(monkeypatch) -> None:
     qwen = QwenTTSEngine(cfg)
     with pytest.raises(TTSError, match="DASHSCOPE_API_KEY"):
         await qwen.synthesize("测试", 1.25)
+    assert qwen.is_circuit_open() is True
+
+
+async def test_qwen_tts_invalid_text_does_not_trip_circuit(monkeypatch) -> None:
+    assert _is_qwen_invalid_text_error(
+        400,
+        'id:1\nevent:error\n:HTTP_STATUS/400\ndata:{"code":"InvalidParameter","message":"Due to invalid text, invalid audio was returned."}',
+    )
+    assert _is_qwen_invalid_text_error("InvalidParameter", "Due to invalid text, invalid audio was returned.")
+    assert not _is_qwen_invalid_text_error(400, '{"code":"InvalidParameter","message":"Invalid voice"}')
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: bytes):
+            self.status_code = status_code
+            self._body = body
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def aread(self) -> bytes:
+            return self._body
+
+        async def aiter_lines(self):
+            for line in self._body.decode("utf-8").splitlines():
+                yield line
+
+    class _FakeClient:
+        status_to_return = 400
+        body_to_return = b'data:{"code":"InvalidParameter","message":"Due to invalid text, invalid audio was returned."}'
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        def stream(self, method, url, json=None, headers=None):
+            return _FakeResp(self.status_to_return, self.body_to_return)
+
+    monkeypatch.setattr(engines_mod.httpx, "AsyncClient", _FakeClient)
+    cfg = AppConfig(tts=TTSConfig(engine="qwen_tts", qwen_tts=QwenTTSConfig(timeout_s=1.0, circuit_breaker_s=15.0)))
+    qwen = QwenTTSEngine(cfg, api_key="test-key")
+
+    assert await qwen.synthesize("────", 1.25) == b""
+    assert qwen.is_circuit_open() is False
+
+    _FakeClient.status_to_return = 500
+    _FakeClient.body_to_return = b'{"message":"internal error"}'
+    with pytest.raises(TTSError, match="Qwen TTS HTTP 500"):
+        await qwen.synthesize("正常文本", 1.25)
     assert qwen.is_circuit_open() is True

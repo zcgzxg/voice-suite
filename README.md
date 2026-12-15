@@ -33,7 +33,8 @@ vinput provider use voice-suite
 
 ## 语音输入（STT）配置建议与多后端切换
 
-- **防误触按键模式**：在 `~/.config/fcitx5/conf/vinput.conf` 顶层设置 `TriggerMode=Hold`（需先 `fcitx5-remote -e` 停止后再修改，避免退出覆写），按住右 `Alt` 说话、松开结束。
+- **防误触按键模式**：在 `~/.config/fcitx5/conf/vinput.conf` 顶层设置 `TriggerMode=Hold`（需先 `fcitx5-remote -e` 停止后再修改，避免退出覆写）可关闭短按持续录音的 `Tap` 开关模式；注意 `fcitx5-vinput` 在 `Hold` 模式下按下仍会立即录音并附带 500 ms 尾缓冲，单点误触同样会产生约 0.6–0.76 s 音频。如需彻底防止单点误触，建议更换不易误碰的 `TriggerKey`（如 `Super_R` 或组合键），或将 `audio.min_duration_s` 提高至 `0.85`。
+- **超时配置建议（代理链路 / 长句识别）**：若系统通过本地代理/TUN 转发流量或经常口述 30–60 s 长句，建议适当放宽 `config.yaml` 的 `network.connect_timeout_s`（如 `10.0`）、`network.read_timeout_s`（如 `25.0`），并同步调高 `~/.config/vinput/config.json` 中对应 provider 的 `timeout_ms`（如 `35000`）。
 - **避免双重增益**：在 `~/.config/vinput/config.json` 中设置 `"normalize_audio": false`，统一交由 `voice-suite` 内部的 80 Hz 高通滤波与 SNR 感知 AGC 处理。
 - **阿里云百炼工作空间 Key**：若使用百炼工作空间 API Key（`sk-ws-...`），请将 `config.yaml` 中的 `stt.qwen_asr.base_url` 设为控制台提供的该工作空间 OpenAI 兼容地址（`https://<workspace>.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`）；若 TTS 同时启用 `tts.engine: "qwen_tts"`（`qwen3-tts-flash`，默认音色 `Cherry`，可在 `tts.qwen_tts.voice` 切换如 `Serena`、`Ethan`、`Maia` 等），请同步将 `tts.qwen_tts.base_url` 替换为同一工作空间域名（`/api/v1/services/aigc/multimodal-generation/generation`）并重启 `voice-tts.service`。
 - **多 Provider 切换**：可在 `~/.config/vinput/config.json` 的 `asr.providers` 中注册多个条目，并通过 `env: {"VINPUT_ASR_BACKEND": "gemini"}` 等环境变量覆盖后端，再使用 `vinput provider use <id>` 随时切换。

@@ -54,7 +54,7 @@
     1. 官方 `debian12_amd64.deb` 仅依赖 `fcitx5 (>= 5.0.5)`，可直接安装并需启用 `vinput-daemon.service`；
     2. 用户 Provider 脚本目录为 `${XDG_DATA_HOME:-$HOME/.local/share}/vinput/providers/voice-suite/`，宿主注册配置为 `~/.config/vinput/config.json` 的 `asr.providers[]`（`type: "command"`, `stream: false`, `timeout_ms: 15000`）；
     3. 批处理输入通过 `stdin` 传入 16 kHz mono `s16le` PCM（`provider.py` 同时兼容 `VINPUT_ASR_AUDIO_PATH` WAV），`stderr` 会被宿主转发为桌面通知因此正常识别需保持静默；
-    4. 为防止轻点右 `Alt` 误触，实机将 `~/.config/fcitx5/conf/vinput.conf` 设为 `TriggerMode=Hold`（按住说话、松开上屏）。
+    4. 为避免短按停留在持续录音态，实机将 `~/.config/fcitx5/conf/vinput.conf` 设为 `TriggerMode=Hold`（松开即停，并附带 500 ms 尾缓冲）；因 `fcitx5-vinput` 无最小按住时长阈值，彻底防单点误触需改用不易误碰的 `TriggerKey`（如 `Super_R`/组合键）或提高 `audio.min_duration_s`（如 `0.85`）。
 
 ## Critical User Journeys (CUJs)
 
@@ -200,13 +200,13 @@ flowchart LR
     2. 合并 OCR/终端单换行硬折行（保留 `\n\n` 段落分隔）；
     3. 先将 Markdown 链接 `[label](url)` 替换为 `label`，再将剩余 `https?://[^\s)\]>]+` 替换为“链接”（避免吞掉末尾右括号或标点）；
     4. 仅剥离行首标题 `#+\s+` 与成对 `**...**`/行内反引号，避免误伤 `C#`、`#123`、`2**3`。
-*   **结构保护分句**：使用 `(?<=[。！？!?]|(?<!\d)\.(?=\s|$))` 切句，保护 `v1.2.3`、`audio.py`、`foo.bar()`；对超过精确阈值 `120` 字符的长句按优先级（中文/英文逗号分号冒号顿号 -> 空白符 -> 120 字符硬切）进行软切分。
+*   **结构保护分句**：使用 `(?<=[。！？!?]|(?<!\d)\.(?=\s|$))` 切句，保护 `v1.2.3`、`audio.py`、`foo.bar()`；对超过精确阈值 `120` 字符的长句按优先级（中文/英文逗号分号冒号顿号 -> 空白符 -> 120 字符硬切）进行软切分，并跳过不含任何字母/数字的纯符号/分隔线片段（如 `──────────`、`---`、`（）`）。
 
 #### 3. 纯 `asyncio` 音频管线、原生采样率 `pw-cat` 与 UDS 协议
 
 *   **异步统一引擎协议**：所有引擎实现 `TTSEngine` 协议，暴露只读属性 `sample_rate: int` 与 `async def synthesize(self, text: str, speed: float) -> bytes`（返回单声道 `int16` PCM）：
     *   `EdgeTTSEngine`（`sample_rate = 24000`）：使用 `edge-tts>=7.3.0` 按 `rate = f"{round((speed - 1.0) * 100):+d}%"` 收集单句 MP3，经 `asyncio.to_thread(miniaudio.decode, ...)` 解码为 24 kHz mono `int16`；`edge_tts.exceptions.NoAudioReceived`（纯标点片段）返回 `b""` 且**不触发熔断**；单句超时（`edge_timeout_s`）或网络异常触发 `60s` 熔断，并在 `stderr` 记录降级告警，**触发超时的当前句立即改由本地引擎重新合成**（不丢句）。
-    *   `QwenTTSEngine`（`sample_rate = 24000`，`tts.engine: "qwen_tts"`）：复用 `DASHSCOPE_API_KEY` 与 `httpx[socks]`，以 `X-DashScope-SSE: enable` 流式调用阿里云百炼 `qwen3-tts-flash`（`/api/v1/services/aigc/multimodal-generation/generation`，支持工作空间域名），原生透传 `parameters.speech_rate`（限幅 `0.5`–`2.0`）与 `voice`（如 `Cherry`、`Serena`、`Ethan`、`Maia` 等），自动剥离首个 SSE 音频块的 RIFF/WAVE 头并拼接输出 24 kHz mono `int16` PCM；单句超时（默认 `10.0s`）或异常同样触发熔断并降级本地引擎。
+    *   `QwenTTSEngine`（`sample_rate = 24000`，`tts.engine: "qwen_tts"`）：复用 `DASHSCOPE_API_KEY` 与 `httpx[socks]`，以 `X-DashScope-SSE: enable` 流式调用阿里云百炼 `qwen3-tts-flash`（`/api/v1/services/aigc/multimodal-generation/generation`，支持工作空间域名），原生透传 `parameters.speech_rate`（限幅 `0.5`–`2.0`）与 `voice`（如 `Cherry`、`Serena`、`Ethan`、`Maia` 等），自动剥离首个 SSE 音频块的 RIFF/WAVE 头并拼接输出 24 kHz mono `int16` PCM；对不可朗读文本引起的 `InvalidParameter`（如 `invalid text`/`invalid audio`）直接返回 `b""` 且**不触发熔断**；使用 `qwen_tts.timeout_s`（默认 `15.0s`）作为 SSE 读写超时上限（整句流式总上限 `max(timeout_s * 3, 30s)`），超时或服务端/网络异常触发 `15s` 熔断（`qwen_tts.circuit_breaker_s`）并降级本地引擎。
     *   `LocalSherpaTTSEngine`（`sample_rate = 16000`，使用模型原生采样率，不做 `np.interp` 重采样）：加载 `OfflineTtsMatchaModelConfig`（使用 `acoustic_model`、`vocoder`、`tokens`、`lexicon`、`data_dir` 与 `rule_fsts`，不使用废弃的 `dict_dir`），通过 `asyncio.to_thread` 执行推理，经 `np.clip(samples, -1.0, 1.0) * 32767` 量化为 `int16`。
 *   **纯 `asyncio` 抢占与状态机**：守护进程完全运行在 `asyncio` 事件循环中（无阻塞 `queue.Queue`、无独立播放线程、无 20 ms 手动切片）。维护 `(sentences, current_idx, is_speaking, session_id)`：
     *   播放协程按序合成并播放 `current_idx`，同时以可取消 `asyncio.Task` 预合成 `current_idx + 1`（1 句前瞻）；通过 `asyncio.create_subprocess_exec("pw-cat", "--playback", "--raw", "--format", "s16", "--rate", str(engine.sample_rate), "--channels", "1", "-")` 按当前引擎原生采样率写入 PCM。
@@ -299,6 +299,7 @@ flowchart LR
 | **输入载荷过大（长录音 / 大剪贴板）** | 超出云端 API 载荷上限或引发内存/正则卡顿 | STT 录音硬截断 `60s`（`1.92 MB`）；TTS 选区/剪贴板/OCR 文本硬截断 `100 KB` |
 | **终端误执行换行符 / LLM 幻觉文本** | STT 识别文本含 `\n` 在终端直接触发执行 | `voice-stt-provider` 输出前强制替换 `\r`/`\n` 为空格并去除首尾空白 |
 | **PipeWire 路由切换或 `pw-cat` 异常退出** | TTS 播放中断或管道写入 `BrokenPipeError` | 每次播放/抢占按需启停 `pw-cat`，捕获 `BrokenPipeError` 清理子进程并恢复空闲态 |
+| **纯符号文本触发百炼 `HTTP 400 InvalidParameter` 与代理建连超时** | 分隔线/空括号等无可发音片段导致 `qwen3-tts-flash` 报错并误熔断整分钟；代理/TUN 抖动导致 `connect_timeout_s` 过短断连 | `cleaner` 过滤不含字母/数字的纯符号片段；`QwenTTSEngine` 对 `InvalidParameter`（`invalid text`/`invalid audio`）返回 `b""` 且不熔断，熔断窗口缩至 `15s`；代理或长句场景可在用户 `config.yaml` / `vinput` `timeout_ms` 中适当放宽超时 |
 
 ## Additional Resources
 
@@ -347,7 +348,7 @@ flowchart LR
     *   `network`: `proxy: ""`、`connect_timeout_s: 3.0`、`read_timeout_s: 8.0`
     *   `stt`: `backend: "gemini"`、`fallback_to_local: true`、`max_duration_s: 60.0`、`vocab: []`；`gemini: {base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash"}`、`qwen_asr: {base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-asr-flash"}`、`groq_llm: {base_url: "https://api.groq.com/openai/v1", whisper_model: "whisper-large-v3-turbo", llm_model: "llama-3.3-70b-versatile"}`
     *   `audio`: `input_target: ""`（PipeWire 节点名，留空使用默认源）、`sample_rate: 16000`、`min_duration_s: 0.25`、`tail_trim_ms: 40`、`target_rms_dbfs: -18.0`、`max_gain_db: 24.0`、`peak_limit_dbfs: -1.0`
-    *   `tts`: `engine: "edge"`（可选 `edge | qwen_tts | local`）、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`qwen_tts: {base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", model: "qwen3-tts-flash", voice: "Cherry", language_type: "Auto", timeout_s: 10.0, circuit_breaker_s: 60.0}`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_engine: "rapidocr"`、`ocr_lang: "chi_sim+eng"`。
+    *   `tts`: `engine: "edge"`（可选 `edge | qwen_tts | local`）、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`qwen_tts: {base_url: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", model: "qwen3-tts-flash", voice: "Cherry", language_type: "Auto", timeout_s: 15.0, circuit_breaker_s: 15.0}`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_engine: "rapidocr"`、`ocr_lang: "chi_sim+eng"`。
 
 #### 4. `src/voice_suite/__init__.py` (Create)
 
@@ -517,12 +518,12 @@ flowchart LR
 #### 34. `tests/test_cleaner.py` (Create)
 
 *   **Type / Scope**: 单元测试（文本清洗、结构保护分句与凭据守卫）
-*   **Proposed Changes**: 验证技术文本不拆碎 `v1.2.3`/`audio.py`/`foo.bar()`、精确 `120` 字符软切分优先级、`code_block_mode`（含未闭合围栏）、不误伤 `C#`/`2**3`/URL 尾标点、OCR 单换行合并，以及 `contains_secret` 命中 `sk-`/`AIza`/`gsk_`/`ghp_`/`BEGIN PRIVATE KEY` 且对 `disk-space`/`task-1` 无误报。
+*   **Proposed Changes**: 验证技术文本不拆碎 `v1.2.3`/`audio.py`/`foo.bar()`、精确 `120` 字符软切分优先级、`code_block_mode`（含未闭合围栏）、不误伤 `C#`/`2**3`/URL 尾标点、OCR 单换行合并、跳过无可发音纯符号片段（如分隔线/空括号/纯 emoji 且保留含符号正常句），以及 `contains_secret` 命中 `sk-`/`AIza`/`gsk_`/`ghp_`/`BEGIN PRIVATE KEY` 且对 `disk-space`/`task-1` 无误报。
 
 #### 35. `tests/test_tts_daemon.py` (Create)
 
 *   **Type / Scope**: 单元测试（纯 `asyncio` TTS 守护进程与引擎熔断降级）
-*   **Proposed Changes**: Mock `edge-tts`、`qwen_tts`、`sherpa-onnx`、`pw-cat` 与 `notify-send`，验证 UDS JSON-Lines 状态表、`pw-cat` 传入 `--raw` 与引擎原生采样率（`24000`/`16000`）、抢占时取消任务并调用 `pw-cat.terminate()`（验证调用顺序与状态转换，不依赖易抖动的墙钟计时）、`next` 在空闲/末句边界、`speak_text` 抢占、`cycle_speed` 5 档回绕重载当前句与 `state.json` 原子持久化、`secret_guard` 跳过云端引擎、`NoAudioReceived` 不触发熔断、`QwenTTSEngine` URL 解析/WAV 头剥离/缺 Key 熔断/路由降级告警，以及 `edge-tts` 超时触发 `60s` 熔断并立即本地重试当前句。
+*   **Proposed Changes**: Mock `edge-tts`、`qwen_tts`、`sherpa-onnx`、`pw-cat` 与 `notify-send`，验证 UDS JSON-Lines 状态表、`pw-cat` 传入 `--raw` 与引擎原生采样率（`24000`/`16000`）、抢占时取消任务并调用 `pw-cat.terminate()`（验证调用顺序与状态转换，不依赖易抖动的墙钟计时）、`next` 在空闲/末句边界、`speak_text` 抢占、`cycle_speed` 5 档回绕重载当前句与 `state.json` 原子持久化、`secret_guard` 跳过云端引擎、`NoAudioReceived` 不触发熔断、`QwenTTSEngine` URL 解析/WAV 头剥离/缺 Key 熔断/`InvalidParameter` 空音频不熔断而 `HTTP 500` 触发熔断/路由降级告警，以及 `edge-tts` 超时触发 `60s` 熔断并立即本地重试当前句。
 
 #### 36. `tests/test_cli.py` & `tests/test_models.py` (Create)
 

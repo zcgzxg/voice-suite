@@ -49,8 +49,8 @@ tts:
     model: "qwen3-tts-flash"
     voice: "Cherry"
     language_type: "Auto"
-    timeout_s: 10.0
-    circuit_breaker_s: 60.0
+    timeout_s: 15.0
+    circuit_breaker_s: 15.0
   default_speed: 1.25
   speed_presets:
     - 1.0

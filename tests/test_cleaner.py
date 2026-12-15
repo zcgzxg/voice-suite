@@ -75,3 +75,9 @@ def test_contains_secret_matches_keys_and_avoids_false_positives() -> None:
     # No false positives on ordinary developer identifiers
     assert contains_secret("check disk-space and task-1 and flask-login") is False
     assert contains_secret("https://github.com/user/repo") is False
+
+
+def test_skips_non_speakable_symbol_only_fragments() -> None:
+    text = "前文。\n\n──────────\n\n（）\n\n---\n\n🚀✅\n\n你好（测试）世界。标题 ──── 内容。"
+    sents = clean_and_split(text)
+    assert sents == ["前文。", "你好（测试）世界。", "标题 ──── 内容。"]

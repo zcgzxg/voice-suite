@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
@@ -77,6 +78,11 @@ def _merge_single_newlines(text: str) -> str:
     return "\n\n".join(merged)
 
 
+def _is_speakable(text: str) -> bool:
+    """Return True if text contains at least one Unicode letter or number."""
+    return any(unicodedata.category(ch)[0] in ("L", "N") for ch in text)
+
+
 def _soft_split_sentence(sentence: str, max_chars: int) -> list[str]:
     """Split a sentence exceeding max_chars by punctuation -> whitespace -> hard cut."""
     text = sentence.strip()
@@ -143,6 +149,8 @@ def clean_and_split(
             sent = re.sub(r"\s+", " ", raw_sent).strip()
             if not sent:
                 continue
-            sentences.extend(_soft_split_sentence(sent, max_chars))
+            for part in _soft_split_sentence(sent, max_chars):
+                if _is_speakable(part):
+                    sentences.append(part)
 
     return sentences

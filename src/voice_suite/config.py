@@ -96,8 +96,8 @@ class QwenTTSConfig:
     model: str = "qwen3-tts-flash"
     voice: str = "Cherry"
     language_type: str = "Auto"
-    timeout_s: float = 10.0
-    circuit_breaker_s: float = 60.0
+    timeout_s: float = 15.0
+    circuit_breaker_s: float = 15.0
 
 
 @dataclass

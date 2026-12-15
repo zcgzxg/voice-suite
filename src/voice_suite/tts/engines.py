@@ -39,6 +39,14 @@ def _strip_wav_header(data: bytes) -> bytes:
     return data[44:] if len(data) > 44 else b""
 
 
+def _is_qwen_invalid_text_error(code: int | str, detail: str) -> bool:
+    """Return True if DashScope rejected non-speakable/empty-audio text without backend failure."""
+    lower = detail.lower()
+    if "invalid text" in lower or "invalid audio" in lower:
+        return code == 400 or str(code) == "InvalidParameter" or "invalidparameter" in lower
+    return False
+
+
 def _resolve_qwen_tts_url(base_url: str) -> str:
     url = base_url.strip().rstrip("/")
     if not url:
@@ -207,6 +215,8 @@ class QwenTTSEngine:
             async with client.stream("POST", url, json=payload, headers=headers) as resp:
                 if resp.status_code >= 400:
                     body = (await resp.aread()).decode("utf-8", errors="replace").strip()
+                    if _is_qwen_invalid_text_error(resp.status_code, body):
+                        return b""
                     raise TTSError(f"Qwen TTS HTTP {resp.status_code}: {body[:200]}")
 
                 async for line in resp.aiter_lines():
@@ -221,8 +231,11 @@ class QwenTTSEngine:
                         raise TTSError("Qwen TTS returned invalid SSE JSON") from exc
 
                     if isinstance(event, dict) and event.get("code"):
-                        msg = event.get("message", "")
-                        raise TTSError(f"Qwen TTS API error {event.get('code')}: {msg}")
+                        code = str(event.get("code", ""))
+                        msg = str(event.get("message", ""))
+                        if _is_qwen_invalid_text_error(code, msg):
+                            return b""
+                        raise TTSError(f"Qwen TTS API error {code}: {msg}")
 
                     output = event.get("output") if isinstance(event, dict) else None
                     audio = output.get("audio") if isinstance(output, dict) else None
@@ -246,10 +259,11 @@ class QwenTTSEngine:
             raise TTSError("Qwen TTS circuit breaker is open")
 
         proxy = resolve_proxy(self._config, allow_socks=True)
+        total_timeout_s = max(self._config.tts.qwen_tts.timeout_s * 3.0, 30.0)
         try:
             return await asyncio.wait_for(
                 self._fetch_pcm(text, speed, proxy),
-                timeout=self._config.tts.qwen_tts.timeout_s,
+                timeout=total_timeout_s,
             )
         except asyncio.CancelledError:
             raise
@@ -258,7 +272,8 @@ class QwenTTSEngine:
             raise
         except Exception as exc:
             self.trip_circuit()
-            raise TTSError(f"Qwen TTS failed: {type(exc).__name__}: {exc}") from exc
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            raise TTSError(f"Qwen TTS failed: {detail}") from exc
 
 
 class LocalSherpaTTSEngine:
