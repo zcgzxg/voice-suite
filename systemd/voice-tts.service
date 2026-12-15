@@ -1,0 +1,13 @@
+[Unit]
+Description=voice-suite Cross-Window TTS Daemon
+PartOf=graphical-session.target
+After=graphical-session.target plasma-kwin_wayland.service pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/voice-tts-daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

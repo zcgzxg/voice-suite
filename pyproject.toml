@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "voice-suite"
+version = "0.1.0"
+description = "Debian KDE Plasma (Wayland) developer STT provider and cross-window TTS suite"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "httpx[socks]>=0.27",
+    "edge-tts>=7.3.0",
+    "miniaudio>=1.61",
+    "pyyaml>=6.0",
+    "sherpa-onnx>=1.10,<2.0",
+    "sherpa-onnx-core>=1.10,<2.0",
+]
+
+[project.scripts]
+voice-stt-provider = "voice_suite.stt.provider:main"
+voice-tts-daemon = "voice_suite.tts.daemon:main"
+voice-tts-ctl = "voice_suite.cli:tts_ctl_main"
+voice-benchmark-stt = "voice_suite.benchmark:main"
+voice-prepare-models = "voice_suite.models:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/voice_suite"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

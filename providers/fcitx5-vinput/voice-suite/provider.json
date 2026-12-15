@@ -1,0 +1,11 @@
+{
+  "id": "voice-suite",
+  "type": "command",
+  "command": "python3",
+  "args": [
+    "~/.local/share/vinput/providers/voice-suite/entry.py"
+  ],
+  "env": {},
+  "stream": false,
+  "timeout_ms": 15000
+}

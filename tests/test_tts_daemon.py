@@ -1,0 +1,232 @@
+"""Tests for voice_suite.tts.daemon and voice_suite.tts.engines."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from edge_tts.exceptions import NoAudioReceived
+import pytest
+
+from voice_suite.config import AppConfig, TTSConfig, XDGPaths
+from voice_suite.tts import daemon as daemon_mod
+from voice_suite.tts import engines as engines_mod
+from voice_suite.tts.engines import EdgeTTSEngine, TTSError
+
+
+class _FakeStdin:
+    def write(self, data: bytes) -> None:
+        pass
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class _FakePwCat:
+    def __init__(self, cmd: tuple[str, ...], hold_event: asyncio.Event | None = None):
+        self.cmd = cmd
+        self.stdin = _FakeStdin()
+        self.returncode: int | None = None
+        self.terminated = False
+        self.killed = False
+        self._hold = hold_event
+        self._done = asyncio.Event()
+        if hold_event is None:
+            self.returncode = 0
+            self._done.set()
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.returncode = -15
+        self._done.set()
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+        self._done.set()
+
+    async def wait(self) -> int:
+        if self._hold is not None:
+            done_task = asyncio.create_task(self._done.wait())
+            hold_task = asyncio.create_task(self._hold.wait())
+            _, pending = await asyncio.wait(
+                {done_task, hold_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for p in pending:
+                p.cancel()
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+class _MockEngine:
+    def __init__(self, sample_rate: int, fail_once: bool = False):
+        self._sr = sample_rate
+        self.fail_once = fail_once
+        self.calls: list[tuple[str, float]] = []
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sr
+
+    async def synthesize(self, text: str, speed: float) -> bytes:
+        self.calls.append((text, speed))
+        if self.fail_once:
+            self.fail_once = False
+            raise TTSError("simulated timeout")
+        return b"\x00\x01" * 160
+
+
+def _make_paths(tmp_path: Path) -> XDGPaths:
+    return XDGPaths(
+        config_dir=tmp_path / "cfg",
+        cache_dir=tmp_path / "cache",
+        state_dir=tmp_path / "state",
+        runtime_dir=tmp_path / "run",
+    )
+
+
+async def test_daemon_uds_speak_next_preempt_and_cycle_speed(monkeypatch, tmp_path: Path) -> None:
+    spawned_pw: list[_FakePwCat] = []
+    notify_calls: list[tuple[str, ...]] = []
+    hold = asyncio.Event()
+
+    async def fake_exec(*cmd, **kwargs):
+        if cmd[0] == "pw-cat":
+            proc = _FakePwCat(cmd, hold_event=hold)
+            spawned_pw.append(proc)
+            return proc
+        if cmd[0] == "notify-send":
+            notify_calls.append(cmd)
+            return _FakePwCat(cmd, hold_event=None)
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(daemon_mod.asyncio, "create_subprocess_exec", fake_exec)
+
+    edge = _MockEngine(24000)
+    local = _MockEngine(16000)
+    paths = _make_paths(tmp_path)
+
+    async def fake_capture(state, max_bytes):
+        return "第一句。第二句。"
+
+    d = daemon_mod.VoiceTTSDaemon(
+        AppConfig(), paths, edge_engine=edge, local_engine=local, capture_fn=fake_capture
+    )
+
+    # Idle next -> idle
+    r_idle = await d.handle_command({"cmd": "next"})
+    assert r_idle["status"] == "idle"
+
+    # Speak starts playing sentence 0
+    r_play = await d.handle_command({"cmd": "speak"})
+    assert r_play == {"ok": True, "status": "playing", "speed": 1.25, "error": None}
+    await asyncio.sleep(0.02)
+    assert len(spawned_pw) == 1
+    assert "--raw" in spawned_pw[0].cmd
+    assert "24000" in spawned_pw[0].cmd
+
+    # cycle_speed wraps & persists & preempts current pw-cat
+    r_spd = await d.handle_command({"cmd": "cycle_speed"})
+    assert r_spd["status"] == "speed_updated"
+    assert r_spd["speed"] == 1.5
+    assert spawned_pw[0].terminated is True
+    persisted = json.loads(paths.state_file.read_text(encoding="utf-8"))
+    assert persisted == {"speed": 1.5}
+    await asyncio.sleep(0.02)
+    assert len(notify_calls) >= 1
+
+    # next skips to sentence 1
+    r_next = await d.handle_command({"cmd": "next"})
+    assert r_next["status"] == "skipped"
+    await asyncio.sleep(0.02)
+    assert d.current_idx == 1
+
+    # next on last sentence stops
+    r_stop = await d.handle_command({"cmd": "next"})
+    assert r_stop["status"] == "stopped"
+    assert d.is_speaking is False
+
+    # Wrap speed 1.5 -> 1.75 -> 2.0 -> 1.0
+    for expected in (1.75, 2.0, 1.0):
+        res = await d.handle_command({"cmd": "cycle_speed"})
+        assert res["speed"] == expected
+
+
+async def test_daemon_secret_guard_forces_local_16k(monkeypatch, tmp_path: Path) -> None:
+    spawned_pw: list[_FakePwCat] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        proc = _FakePwCat(cmd, hold_event=None)
+        if cmd[0] == "pw-cat":
+            spawned_pw.append(proc)
+        return proc
+
+    monkeypatch.setattr(daemon_mod.asyncio, "create_subprocess_exec", fake_exec)
+
+    edge = _MockEngine(24000)
+    local = _MockEngine(16000)
+    d = daemon_mod.VoiceTTSDaemon(
+        AppConfig(), _make_paths(tmp_path), edge_engine=edge, local_engine=local
+    )
+
+    resp = await d.handle_command(
+        {"cmd": "speak_text", "text": "我的密钥是 sk-1234567890abcdef1234"}
+    )
+    assert resp["status"] == "playing"
+    await asyncio.sleep(0.03)
+    assert len(edge.calls) == 0
+    assert len(local.calls) == 1
+    assert len(spawned_pw) == 1
+    assert "16000" in spawned_pw[0].cmd
+
+
+async def test_edge_timeout_trips_circuit_and_retries_same_sentence_locally(
+    monkeypatch, tmp_path: Path
+) -> None:
+    spawned_pw: list[_FakePwCat] = []
+
+    async def fake_exec(*cmd, **kwargs):
+        proc = _FakePwCat(cmd, hold_event=None)
+        if cmd[0] == "pw-cat":
+            spawned_pw.append(proc)
+        return proc
+
+    monkeypatch.setattr(daemon_mod.asyncio, "create_subprocess_exec", fake_exec)
+
+    cfg = AppConfig(tts=TTSConfig(edge_timeout_s=0.05, edge_circuit_breaker_s=60.0))
+    edge = EdgeTTSEngine(cfg)
+
+    async def slow_fetch(text, rate, proxy):
+        await asyncio.sleep(1.0)
+        return b""
+
+    monkeypatch.setattr(edge, "_fetch_mp3", slow_fetch)
+
+    local = _MockEngine(16000)
+    d = daemon_mod.VoiceTTSDaemon(cfg, _make_paths(tmp_path), edge_engine=edge, local_engine=local)
+
+    await d.handle_command({"cmd": "speak_text", "text": "第一句。第二句。"})
+    await asyncio.sleep(0.15)
+
+    assert edge.is_circuit_open() is True
+    # Both sentences played locally without dropping sentence 0
+    assert [c[0] for c in local.calls] == ["第一句。", "第二句。"]
+    assert all("16000" in p.cmd for p in spawned_pw)
+
+
+async def test_edge_no_audio_received_does_not_trip_circuit(monkeypatch) -> None:
+    cfg = AppConfig()
+    edge = EdgeTTSEngine(cfg)
+
+    async def raise_no_audio(text, rate, proxy):
+        raise NoAudioReceived("no audio")
+
+    monkeypatch.setattr(edge, "_fetch_mp3", raise_no_audio)
+    out = await edge.synthesize("...", 1.25)
+    assert out == b""
+    assert edge.is_circuit_open() is False
