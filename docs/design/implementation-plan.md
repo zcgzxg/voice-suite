@@ -78,9 +78,9 @@
 
 ### CUJ 4: 不可选中内容的框选屏幕区域 OCR 朗读
 
-*   **Given**: `voice-tts.service` 正在运行，系统已安装 `spectacle` 与含 `chi_sim+eng` 语言包的 `tesseract`。屏幕上显示不可拖选的图片、PDF 或弹窗文字。
+*   **Given**: `voice-tts.service` 正在运行，系统已安装 `spectacle`（默认 OCR 引擎为本地 `rapidocr-onnxruntime`，可选兜底为 `tesseract` `chi_sim+eng`）。屏幕上显示不可拖选的图片、PDF 或弹窗文字。
 *   **When**: 用户按下 `Meta+Shift+O`，框选目标屏幕区域并确认（或按 `Esc` 取消）。
-*   **Then**: 确认框选后，`voice-tts-ctl ocr` 截取区域、通过 `tesseract` 识别中英文并发送给 `voice-tts-daemon` 抢占开始连续朗读，随后立即删除临时截图；若用户按 `Esc` 取消，命令静默退出且无残留文件。
+*   **Then**: 确认框选后，`voice-tts-ctl ocr` 截取区域、通过 RapidOCR（PP-OCRv4 ONNX，或在 `ocr_engine: "tesseract"` / 缺失时回退 `tesseract`）识别中英文并发送给 `voice-tts-daemon` 抢占开始连续朗读，随后立即删除临时截图；若用户按 `Esc` 取消，命令静默退出且无残留文件。
 
 ### CUJ 5: 含敏感凭据文本或断网时的 TTS 隐私保护与离线兜底
 
@@ -104,7 +104,7 @@
 | 输入法框架 | `fcitx5`（含 `fcitx5-module-wayland` / GTK / Qt 前端）+ `fcitx5-vinput` | STT 的触发、录音采集与文本提交均由 `fcitx5-vinput` 与 Fcitx5 原生协议完成 |
 | 计算资源 | 多核 x86_64 CPU | 本地 ONNX 推理（SenseVoiceSmall / Matcha-zh-en）在 CPU 上完成（预期单句推理延迟 100–300 ms） |
 | 音频栈 | PipeWire（提供 `pw-record`、`pw-cat`） | TTS 播放与 `voice-benchmark-stt` 录音通过 PipeWire `--raw` 原生管道读写 PCM，规避 PortAudio 热插拔断流问题 |
-| 剪贴板与 OCR | `wl-clipboard`、`spectacle`、`tesseract`（含 `chi_sim`、`eng`） | TTS 只读分级取词与系统级区域 OCR，避免在 Python 进程内混装多套 `libonnxruntime.so` |
+| 剪贴板与 OCR | `wl-clipboard`、`spectacle`、`rapidocr-onnxruntime`（PP-OCRv4 ONNX，可选兜底 `tesseract` 含 `chi_sim`/`eng`） | TTS 只读分级取词与本地高精度区域 OCR（在短生命周期 `voice-tts-ctl` 进程中执行，与 `voice-tts-daemon` 的 `sherpa-onnx` 进程隔离，避免同进程 `libonnxruntime.so` 冲突） |
 | Python 环境 | 安装 `uv`（托管 Python 3.12）；`$HOME/.local/bin` 在用户 `$PATH` 中 | 全部 Python 依赖隔离在项目 `.venv/`；无需 `root`、`input` 组或 `ydotoold` |
 
 ### 整体组件划分与目录规范
@@ -169,7 +169,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     A1["任意窗口选区 / 剪贴板"] -->|"Meta+Shift+U"| C1["voice-tts-ctl speak"]
-    A2["屏幕任意区域"] -->|"Meta+Shift+O"| C2["voice-tts-ctl ocr\nspectacle + tesseract"]
+    A2["屏幕任意区域"] -->|"Meta+Shift+O"| C2["voice-tts-ctl ocr\nspectacle + RapidOCR"]
     C1 -->|"UDS JSON speak"| D["voice-tts-daemon\n纯 asyncio + session_id"]
     C2 -->|"UDS JSON speak_text"| D
     D --> CAP["只读分级取词\nL1 Primary / L2 Clipboard\nMIME 白名单 + 100KB 上限"]
@@ -190,7 +190,7 @@ flowchart LR
     *   若 Clipboard 哈希变化且 Primary 哈希未变化（例如在 Zed 中执行 `Ctrl+C` 后按 `Meta+Shift+U`）-> 朗读 Clipboard，更新 `last_source = "clipboard"`；
     *   若 Primary 哈希变化 -> 朗读非空 Primary，更新 `last_source = "primary"`；
     *   若两者均未变化（重复按 `Meta+Shift+U` 重读）-> 优先重读 `last_source` 对应源（非空时），避免重读剪贴板时意外回跳旧 Primary；否则依次回退至非空 Primary / 非空 Clipboard。
-*   **L3（框选区域 OCR）**：由客户端 `voice-tts-ctl ocr` 直接在 GUI 会话环境中执行。在 `$XDG_RUNTIME_DIR` 创建 `0600` 临时 PNG -> 运行 `spectacle -r -b -n -o <tmp.png>`（若退出码非 0 且临时文件为 0 字节，判定为用户按 `Esc` 取消并静默返回 `""`；若命令缺失或异常则输出错误至 `stderr`）-> 运行 `tesseract <tmp.png> stdout -l chi_sim+eng --psm 6` -> `try/finally` 删除临时文件 -> 非空时通过 UDS 发送 `speak_text` 给守护进程。
+*   **L3（框选区域 OCR）**：由客户端 `voice-tts-ctl ocr` 直接在 GUI 会话环境中执行（与 `voice-tts-daemon` 进程隔离）。在 `$XDG_RUNTIME_DIR` 创建 `0600` 临时 PNG -> 运行 `spectacle -r -b -n -o <tmp.png>`（若退出码非 0 且临时文件为 0 字节，判定为用户按 `Esc` 取消并静默返回 `""`；若命令缺失或异常则输出错误至 `stderr`）-> 默认调用本地 `rapidocr-onnxruntime`（PP-OCRv4 ONNX，含同行文本框合并）识别（若 `tts.ocr_engine: "tesseract"` 或未安装 RapidOCR 则回退 `tesseract <tmp.png> stdout -l chi_sim+eng --psm 6`）-> `try/finally` 删除临时文件 -> 非空时通过 UDS 发送 `speak_text` 给守护进程。
 
 #### 2. 敏感凭据守卫、开发者文本清洗与结构保护分句
 
@@ -253,7 +253,7 @@ flowchart LR
 
 *   **Pros**: 全 Python 依赖，无需调用 `tesseract`、`pw-record`、`pw-cat` 等系统命令。
 *   **Cons**: `rapidocr-onnxruntime` + `onnxruntime` 与 `sherpa-onnx` 在同一虚拟环境中存在 `libonnxruntime.so` ABI 冲突风险并增加运行时依赖体积；`sounddevice`（PortAudio）在蓝牙耳机或 USB 麦克风热插拔、PipeWire 路由切换时易出现断流报错。
-*   **Reason for Rejection**: 复用系统 `spectacle + tesseract` 与原生 PipeWire `--raw` 管道可避免 `libonnxruntime.so` 冲突与 PortAudio 热插拔故障。
+*   **Reason for Rejection**: 音频侧复用原生 PipeWire `--raw` 管道可避免 PortAudio 热插拔故障；OCR 侧在短生命周期客户端进程 `voice-tts-ctl` 中调用 `spectacle + RapidOCR`（可选回退 `tesseract`），既获得了暗色主题中英混排高精度，又与 `voice-tts-daemon` 的 `sherpa-onnx` 进程天然隔离，不发生 `libonnxruntime.so` 冲突。
 
 ### Alternative E: 在 TTS 取词时模拟 `Ctrl+C` 复制选区
 
@@ -346,7 +346,7 @@ flowchart LR
     *   `network`: `proxy: ""`、`connect_timeout_s: 3.0`、`read_timeout_s: 8.0`
     *   `stt`: `backend: "gemini"`、`fallback_to_local: true`、`max_duration_s: 60.0`、`vocab: []`；`gemini: {base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash"}`、`qwen_asr: {base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-asr-flash"}`、`groq_llm: {base_url: "https://api.groq.com/openai/v1", whisper_model: "whisper-large-v3-turbo", llm_model: "llama-3.3-70b-versatile"}`
     *   `audio`: `input_target: ""`（PipeWire 节点名，留空使用默认源）、`sample_rate: 16000`、`min_duration_s: 0.25`、`tail_trim_ms: 40`、`target_rms_dbfs: -18.0`、`max_gain_db: 24.0`、`peak_limit_dbfs: -1.0`
-    *   `tts`: `engine: "edge"`、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_lang: "chi_sim+eng"`。
+    *   `tts`: `engine: "edge"`、`fallback_to_local: true`、`edge_voice: "zh-CN-XiaoxiaoNeural"`、`edge_timeout_s: 2.5`、`edge_circuit_breaker_s: 60.0`、`default_speed: 1.25`、`speed_presets: [1.0, 1.25, 1.5, 1.75, 2.0]`、`max_text_bytes: 102400`、`code_block_mode: "summarize"`、`secret_guard: true`、`ocr_engine: "rapidocr"`、`ocr_lang: "chi_sim+eng"`。
 
 #### 4. `src/voice_suite/__init__.py` (Create)
 
@@ -425,7 +425,7 @@ flowchart LR
 *   **Type / Scope**: Wayland 只读分级取词与客户端区域 OCR 模块
 *   **Proposed Changes**:
     *   实现 `SelectionState(last_primary_hash, last_clipboard_hash, last_source)` 与异步 `capture_selection(state, max_bytes=102400) -> str`：通过 `asyncio.create_subprocess_exec` 调用 `wl-paste`（`timeout=0.5s`），对 Primary 与 Clipboard 均执行文本 MIME 白名单过滤与 `max_bytes` 截断，按确定性双源规则返回待朗读文本，严禁模拟 `Ctrl+C`。
-    *   实现 `capture_ocr_region(lang: str, max_bytes: int = 102400) -> str`：在 `$XDG_RUNTIME_DIR` 创建 `0600` 临时 PNG，运行 `spectacle -r -b -n -o <tmp.png>`；若退出码非 0 且文件为 0 字节则静默返回 `""`（用户取消），若命令不存在或异常则抛出明确错误；否则运行 `tesseract <tmp.png> stdout -l <lang> --psm 6` 并按 `max_bytes` 截断，`try/finally` 删除临时文件。
+    *   实现 `capture_ocr_region(lang: str = "chi_sim+eng", max_bytes: int = 102400, *, engine: str = "rapidocr") -> str`：在 `$XDG_RUNTIME_DIR` 创建 `0600` 临时 PNG，运行 `spectacle -r -b -n -o <tmp.png>`；若退出码非 0 且文件为 0 字节则静默返回 `""`（用户取消），若命令不存在或异常则抛出明确错误；否则默认通过 `rapidocr-onnxruntime`（含同行文本框合并 `_merge_rapidocr_results`）识别，并在 `engine == "tesseract"` 或 `ImportError` 时回退 `tesseract <tmp.png> stdout -l <lang> --psm 6`，按 `max_bytes` 截断并 `try/finally` 删除临时文件。
 
 #### 18. `src/voice_suite/tts/cleaner.py` (Create)
 
@@ -510,7 +510,7 @@ flowchart LR
 #### 33. `tests/test_capture.py` (Create)
 
 *   **Type / Scope**: 单元测试（只读分级取词与 OCR 临时文件管理）
-*   **Proposed Changes**: Mock 异步 `wl-paste`、`spectacle` 与 `tesseract`，验证 `SelectionState` 真值表（含重读剪贴板不回跳旧 Primary）、L1/L2 MIME 白名单与 `100 KB` 截断、`timeout=0.5s`、`spectacle` 非零退出且 0 字节文件（`Esc` 取消）静默返回空串、命令缺失抛错及临时文件 `try/finally` 删除。
+*   **Proposed Changes**: Mock 异步 `wl-paste`、`spectacle`、RapidOCR 与 `tesseract`，验证 `SelectionState` 真值表（含重读剪贴板不回跳旧 Primary）、L1/L2 MIME 白名单与 `100 KB` 截断、`timeout=0.5s`、`spectacle` 非零退出且 0 字节文件（`Esc` 取消）静默返回空串、RapidOCR 默认路径与同行文本框合并、`tesseract` 可选路径、命令缺失抛错及临时文件 `try/finally` 删除。
 
 #### 34. `tests/test_cleaner.py` (Create)
 
